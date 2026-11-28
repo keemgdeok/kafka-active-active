@@ -88,7 +88,7 @@ final class AcknowledgementReader {
                 long probe = System.nanoTime() + PROBE_INTERVAL_NANOS;
                 while (!closed.get()) {
                     var records = reader.poll(Duration.ofMillis(100));
-                    if (System.nanoTime() >= probe) {
+                    if (owner.hasMatchingPending(records) || System.nanoTime() >= probe) {
                         var current = generation(from, to);
                         var currentAck = from.identity(config.confirmationTopic(),
                                 KafkaAccess.deadline(config.operationTimeout()), false);

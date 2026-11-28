@@ -238,6 +238,21 @@ class RoutedKafkaPublisherTest {
         var custom = new PublishConfig("events", Duration.ofSeconds(5), 16, 2_000_000, Duration.ofSeconds(5));
         assertEquals(2_000_000, RoutedKafkaPublisher.readerConfig(custom).maxEventBytes());
     }
+    @Test void matchingPendingCheckIdentifiesOnlyActiveAttemptReceipts() throws Exception {
+        var unrelated = new ConsumerRecord<>("ack", 0, 0, EventCodec.uuid(UUID.randomUUID()), new byte[] {1});
+        var malformed = new ConsumerRecord<>("ack", 0, 1, new byte[] {1, 2}, new byte[] {1});
+        assertFalse(publisher.hasMatchingPending(List.of(unrelated, malformed)));
+        var response = publisher.send(EVENT).toCompletableFuture();
+        var raw = a.next();
+        var matchingRecord = ack(raw, EVENT, 0, 5).record("ack");
+        var matching = new ConsumerRecord<>("ack", matchingRecord.partition(), 2, matchingRecord.key(), matchingRecord.value());
+        assertFalse(publisher.hasMatchingPending(List.of(unrelated, malformed)));
+        assertTrue(publisher.hasMatchingPending(List.of(unrelated, matching)));
+        a.completeNext();
+        receipt(0, ack(raw, EVENT, 0, 5));
+        assertEquals(CONFIRMED, response.get(2, TimeUnit.SECONDS).status());
+        assertFalse(publisher.hasMatchingPending(List.of(matching)));
+    }
     @Test void acknowledgementReaderStartsAtEndResumesSameGenerationAndResetsOnRecreatedTopic() {
         var p0 = new org.apache.kafka.common.TopicPartition("ack", 0);
         var p1 = new org.apache.kafka.common.TopicPartition("ack", 1);

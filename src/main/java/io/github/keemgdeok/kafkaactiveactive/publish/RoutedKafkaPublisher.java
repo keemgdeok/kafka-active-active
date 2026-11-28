@@ -76,6 +76,16 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
                 readers.isEmpty() ? null : readers.get(1).failure());
     }
     void observe(int side, AcknowledgementReader.Generation generation) { generations.set(side, generation); }
+    boolean hasMatchingPending(Iterable<org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]>> records) {
+        if (requestsByAttemptId.isEmpty()) { return false; }
+        for (var record : records) {
+            if (record.key() != null && record.key().length == 16) {
+                var key = java.nio.ByteBuffer.wrap(record.key());
+                if (requestsByAttemptId.containsKey(new UUID(key.getLong(), key.getLong()))) { return true; }
+            }
+        }
+        return false;
+    }
     void receipt(int side, org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]> record,
                  AcknowledgementReader.Generation generation) {
         if (record.key() == null || record.key().length != 16) { return; }
