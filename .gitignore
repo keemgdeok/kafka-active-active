@@ -1,6 +1,8 @@
 .gradle/
 build/
+bin/
 .idea/
+.openidea/
 *.iml
 .DS_Store
 *.log

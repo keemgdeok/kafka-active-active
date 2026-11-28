@@ -209,8 +209,59 @@ class RoutedKafkaPublisherTest {
     }
     @Test void missingReaderGenerationAllowsInputButCannotConfirmReplicaEvidence() throws Exception {
         publisher.observe(0, null); var response = publisher.send(EVENT).toCompletableFuture();
-        var raw = a.next(); a.completeNext(); receipt(0, ack(raw, EVENT, 0, 4)); expire();
-        assertEquals(ACCEPTED_DEGRADED, response.get(2, TimeUnit.SECONDS).status());
+        var raw = a.next(); a.completeNext();
+        var result = response.get(2, TimeUnit.SECONDS);
+        assertEquals(ACCEPTED_DEGRADED, result.status());
+        assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterA().evidence());
+        assertEquals(0, publisher.pendingRequests());
+        assertTrue(b.history().isEmpty());
+        receipt(0, ack(raw, EVENT, 0, 4)); expire();
+        assertEquals(result, response.join());
+    }
+    @Test void fallbackAckResolvesDegradedOncePreferredFailsAndPeerReaderIsUnavailable() throws Exception {
+        publisher.observe(1, null);
+        var response = publisher.send(EVENT).toCompletableFuture();
+        a.next();
+        fallback();
+        b.next();
+        b.completeNext();
+        assertFalse(response.isDone(), "must still wait while preferred write is in flight");
+        a.errorNext(new TimeoutException());
+        var result = response.get(2, TimeUnit.SECONDS);
+        assertEquals(ACCEPTED_DEGRADED, result.status());
+        assertEquals(PublishResult.Delivery.FAILED, result.clusterA().delivery());
+        assertEquals("TimeoutException", result.clusterA().errorType());
+        assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterB().evidence());
+        assertEquals(0, publisher.pendingRequests());
+    }
+    @Test void readerConfigPropagatesCustomMaxEventBytes() {
+        var custom = new PublishConfig("events", Duration.ofSeconds(5), 16, 2_000_000, Duration.ofSeconds(5));
+        assertEquals(2_000_000, RoutedKafkaPublisher.readerConfig(custom).maxEventBytes());
+    }
+    @Test void matchingPendingCheckIdentifiesOnlyActiveAttemptReceipts() throws Exception {
+        var unrelated = new ConsumerRecord<>("ack", 0, 0, EventCodec.uuid(UUID.randomUUID()), new byte[] {1});
+        var malformed = new ConsumerRecord<>("ack", 0, 1, new byte[] {1, 2}, new byte[] {1});
+        assertFalse(publisher.hasMatchingPending(List.of(unrelated, malformed)));
+        var response = publisher.send(EVENT).toCompletableFuture();
+        var raw = a.next();
+        var matchingRecord = ack(raw, EVENT, 0, 5).record("ack");
+        var matching = new ConsumerRecord<>("ack", matchingRecord.partition(), 2, matchingRecord.key(), matchingRecord.value());
+        assertFalse(publisher.hasMatchingPending(List.of(unrelated, malformed)));
+        assertTrue(publisher.hasMatchingPending(List.of(unrelated, matching)));
+        a.completeNext();
+        receipt(0, ack(raw, EVENT, 0, 5));
+        assertEquals(CONFIRMED, response.get(2, TimeUnit.SECONDS).status());
+        assertFalse(publisher.hasMatchingPending(List.of(matching)));
+    }
+    @Test void acknowledgementReaderStartsAtEndResumesSameGenerationAndResetsOnRecreatedTopic() {
+        var p0 = new org.apache.kafka.common.TopicPartition("ack", 0);
+        var p1 = new org.apache.kafka.common.TopicPartition("ack", 1);
+        var beginnings = Map.of(p0, 10L, p1, 20L);
+        var ends = Map.of(p0, 50L, p1, 60L);
+        assertEquals(ends, AcknowledgementReader.initialOffsets(A, null, Map.of(), beginnings, ends));
+        assertEquals(Map.of(p0, 10L, p1, 45L), AcknowledgementReader.initialOffsets(A, A, Map.of(p0, 5L, p1, 45L), beginnings, ends));
+        assertEquals(Map.of(p0, 50L, p1, 60L), AcknowledgementReader.initialOffsets(A, A, Map.of(p0, 99L), beginnings, ends));
+        assertEquals(beginnings, AcknowledgementReader.initialOffsets(B, A, Map.of(p0, 40L, p1, 45L), beginnings, ends));
     }
     @Test void directAcksWithoutIndependentNativeIdentitiesCannotClaimTwoStores() throws Exception {
         publisher.observe(1, new AcknowledgementReader.Generation(A, B));

@@ -23,7 +23,21 @@ import org.apache.kafka.clients.consumer.RangeAssignor;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.common.TopicPartition;
 
+/**
+ * Single-cluster active Kafka consumer that filters already-completed event IDs using a compacted
+ * Kafka completion ledger and commits completions atomically per partition with input offsets.
+ *
+ * <p>Thread confinement: create, {@link #poll(Duration)}, {@link #commit(ProcessedBatch)},
+ * {@link #status()}, and {@link #close()} must all be called from the same owning thread.
+ * {@link #commit(ProcessedBatch)} performs its Kafka I/O synchronously on that thread and returns
+ * an already-completed {@link CompletionStage}.
+ *
+ * <p>Failure contract: if {@link #commit(ProcessedBatch)} returns {@link CommitResult.Status#UNKNOWN}
+ * or {@link #poll(Duration)} throws a runtime exception, this instance enters a terminal state; close
+ * and reopen the consumer on the same Kafka cluster so it replays completion history before resuming.
+ */
 public final class ActiveKafkaConsumer implements AutoCloseable {
+    private static final long IDLE_IDENTITY_CHECK_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private static final System.Logger LOG = System.getLogger(ActiveKafkaConsumer.class.getName());
     private final Thread owner = Thread.currentThread();
     private final ConsumerSettings settings;
@@ -44,6 +58,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private String fatal;
     private long filtered;
     private long delivered;
+    private long lastIdentityCheckNanos;
 
     public ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
                                Map<String, Object> peerProperties) {
@@ -72,6 +87,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         KafkaConsumer<byte[], byte[]> reader = null;
         try {
             inputTopicId = ledger.businessTopicId();
+            lastIdentityCheckNanos = System.nanoTime();
             var config = CompletionLedger.readerProperties(settings, activeProperties);
             config.put("group.id", settings.groupId());
             config.put("auto.offset.reset", "none");
@@ -99,11 +115,15 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         }
         if (outstanding != null) { throw new IllegalStateException("commit or close the outstanding batch before polling"); }
         try {
-            verifyInputIdentity();
             var records = new ArrayList<org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]>>();
             input.poll(timeout).forEach(records::add);
+            if (records.isEmpty()) {
+                if (System.nanoTime() - lastIdentityCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS) {
+                    verifyInputIdentity();
+                }
+                return empty = new Batch(List.of());
+            }
             verifyInputIdentity();
-            if (records.isEmpty()) { return empty = new Batch(List.of()); }
             Map<Integer, Long> ends = new HashMap<>();
             for (TopicPartition partition : input.assignment()) {
                 ends.put(partition.partition(), input.position(partition, settings.operationTimeout()));
@@ -235,6 +255,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         if (!inputTopicId.equals(ledger.businessTopicId())) {
             throw new IllegalStateException("business topic identity changed; consumer recovery is required");
         }
+        lastIdentityCheckNanos = System.nanoTime();
     }
     private String offsetMetadata() { return "kaa-ledger=" + ledgerBoundary.topicId() + ";input=" + inputTopicId; }
     private void requireUsable() {
