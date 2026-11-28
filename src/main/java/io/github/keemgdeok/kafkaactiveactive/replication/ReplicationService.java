@@ -32,6 +32,14 @@ import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
 
+/**
+ * Bidirectional streaming replicator for v2 RAW records between two independent Kafka deployments.
+ *
+ * <p>Each direction copies RAW records to the same partition on the peer as REPLICA records, then
+ * atomically commits confirmation receipts and source offsets in a source-local Kafka transaction.
+ * Run one owner per topic and Kafka pair, call {@link #start()} to begin background workers, monitor
+ * health via {@link #status()}, and call {@link #close()} before starting a replacement owner.
+ */
 public final class ReplicationService implements AutoCloseable {
     public enum State { STOPPED, CONNECTING, RUNNING, RETRYING, FAILED, CLOSED }
     public record DirectionStatus(State state, LogIdentity source, LogIdentity target,
@@ -42,6 +50,7 @@ public final class ReplicationService implements AutoCloseable {
     enum Stage { BATCH_READ, BEFORE_TARGET_APPEND, AFTER_TARGET_ACK, BEFORE_SOURCE_COMMIT, AFTER_SOURCE_COMMIT }
     record FaultPoint(Stage stage, int sourceSide, int partition, long offset, int batchSize) {}
     private static final int MIN_BATCH_BYTES = 1024 * 1024;
+    private static final long IDENTITY_PROBE_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private static final System.Logger LOG = System.getLogger(ReplicationService.class.getName());
     private final ReplicationConfig config;
     private final Consumer<FaultPoint> hook;
@@ -179,7 +188,7 @@ public final class ReplicationService implements AutoCloseable {
             }
         }
         private void replicateUntilClosed(KafkaAccess source, KafkaAccess target, Session session) {
-            long nextProbe = 0;
+            long nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
             while (!closed.get()) {
                 ConsumerRecords<byte[], byte[]> records;
                 try { records = session.consumer.poll(Duration.ofMillis(250)); }
@@ -190,11 +199,14 @@ public final class ReplicationService implements AutoCloseable {
                 if (records.isEmpty()) {
                     if (System.nanoTime() >= nextProbe) {
                         requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()));
-                        nextProbe = System.nanoTime() + Duration.ofSeconds(1).toNanos();
+                        nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
                     }
                     continue;
                 }
-                requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()));
+                if (System.nanoTime() >= nextProbe) {
+                    requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()));
+                    nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
+                }
                 var first = records.iterator().next();
                 hook.accept(new FaultPoint(Stage.BATCH_READ, side, first.partition(), first.offset(), records.count()));
                 var acknowledgements = new ArrayList<ReplicationAck>();
@@ -246,6 +258,7 @@ public final class ReplicationService implements AutoCloseable {
                     }
                     long end = deadline(config.operationTimeout());
                     requireSameLogIdentities(source, target, session, end);
+                    nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
                     commitSourceProgress(session, acknowledgements, progress, lastHandled, end);
                 }
                 if (handled < records.count()) {

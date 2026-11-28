@@ -209,8 +209,44 @@ class RoutedKafkaPublisherTest {
     }
     @Test void missingReaderGenerationAllowsInputButCannotConfirmReplicaEvidence() throws Exception {
         publisher.observe(0, null); var response = publisher.send(EVENT).toCompletableFuture();
-        var raw = a.next(); a.completeNext(); receipt(0, ack(raw, EVENT, 0, 4)); expire();
-        assertEquals(ACCEPTED_DEGRADED, response.get(2, TimeUnit.SECONDS).status());
+        var raw = a.next(); a.completeNext();
+        var result = response.get(2, TimeUnit.SECONDS);
+        assertEquals(ACCEPTED_DEGRADED, result.status());
+        assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterA().evidence());
+        assertEquals(0, publisher.pendingRequests());
+        assertTrue(b.history().isEmpty());
+        receipt(0, ack(raw, EVENT, 0, 4)); expire();
+        assertEquals(result, response.join());
+    }
+    @Test void fallbackAckResolvesDegradedOncePreferredFailsAndPeerReaderIsUnavailable() throws Exception {
+        publisher.observe(1, null);
+        var response = publisher.send(EVENT).toCompletableFuture();
+        a.next();
+        fallback();
+        b.next();
+        b.completeNext();
+        assertFalse(response.isDone(), "must still wait while preferred write is in flight");
+        a.errorNext(new TimeoutException());
+        var result = response.get(2, TimeUnit.SECONDS);
+        assertEquals(ACCEPTED_DEGRADED, result.status());
+        assertEquals(PublishResult.Delivery.FAILED, result.clusterA().delivery());
+        assertEquals("TimeoutException", result.clusterA().errorType());
+        assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterB().evidence());
+        assertEquals(0, publisher.pendingRequests());
+    }
+    @Test void readerConfigPropagatesCustomMaxEventBytes() {
+        var custom = new PublishConfig("events", Duration.ofSeconds(5), 16, 2_000_000, Duration.ofSeconds(5));
+        assertEquals(2_000_000, RoutedKafkaPublisher.readerConfig(custom).maxEventBytes());
+    }
+    @Test void acknowledgementReaderStartsAtEndResumesSameGenerationAndResetsOnRecreatedTopic() {
+        var p0 = new org.apache.kafka.common.TopicPartition("ack", 0);
+        var p1 = new org.apache.kafka.common.TopicPartition("ack", 1);
+        var beginnings = Map.of(p0, 10L, p1, 20L);
+        var ends = Map.of(p0, 50L, p1, 60L);
+        assertEquals(ends, AcknowledgementReader.initialOffsets(A, null, Map.of(), beginnings, ends));
+        assertEquals(Map.of(p0, 10L, p1, 45L), AcknowledgementReader.initialOffsets(A, A, Map.of(p0, 5L, p1, 45L), beginnings, ends));
+        assertEquals(Map.of(p0, 50L, p1, 60L), AcknowledgementReader.initialOffsets(A, A, Map.of(p0, 99L), beginnings, ends));
+        assertEquals(beginnings, AcknowledgementReader.initialOffsets(B, A, Map.of(p0, 40L, p1, 45L), beginnings, ends));
     }
     @Test void directAcksWithoutIndependentNativeIdentitiesCannotClaimTwoStores() throws Exception {
         publisher.observe(1, new AcknowledgementReader.Generation(A, B));

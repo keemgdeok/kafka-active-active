@@ -8,6 +8,15 @@ import io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairReport;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairService;
 
+/**
+ * Manual consumer-group switch from a source Kafka cluster to a target Kafka cluster.
+ *
+ * <p>Callers must stop all source consumer processes and keep them stopped before calling
+ * {@link #prepare()}. Preparation verifies process shutdown via the supplied probe, checks that the
+ * group is empty on both clusters, runs bounded data repair and completion-history reconciliation,
+ * and returns a single-use {@link Prepared} handle whose {@link Prepared#startTarget()} re-verifies
+ * log boundaries, resets target input offsets to 0, and opens the target {@link ActiveKafkaConsumer}.
+ */
 public final class GroupTransition {
     private final ConsumerSettings settings;
     private final Map<String, Object> sourceProperties;

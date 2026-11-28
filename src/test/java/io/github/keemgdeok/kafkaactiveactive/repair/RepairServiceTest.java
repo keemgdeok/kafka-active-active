@@ -61,6 +61,25 @@ class RepairServiceTest {
     }
 
     @Test
+    void quiescentAndOneSidedRepairsSkipCopyScansForSidesWithNoMissingEvents() {
+        a.add("only-on-a", "kafka", "value");
+        try (var repair = service(100, 100_000)) {
+            var oneSided = repair.runOnce();
+            assertEquals(0, oneSided.copiedToA());
+            assertEquals(1, oneSided.copiedToB());
+            assertEquals(3, a.scans);
+            assertEquals(2, b.scans);
+
+            a.scans = 0;
+            b.scans = 0;
+            var quiescent = repair.runOnce();
+            assertEquals(0, quiescent.copiedToA() + quiescent.copiedToB());
+            assertEquals(2, a.scans);
+            assertEquals(2, b.scans);
+        }
+    }
+
+    @Test
     void sameIdDifferentPayloadStopsBeforeAnyCopies() {
         a.add("missing", "kafka", "ok");
         a.add("conflict", "hello", "a");
@@ -300,6 +319,7 @@ class RepairServiceTest {
         private String clusterId;
         private String topicId;
         private int captures;
+        private int scans;
         private int closes;
         private int appends;
         private long beginning;
@@ -338,6 +358,7 @@ class RepairServiceTest {
         @Override
         public void scan(RepairReport.LogBoundary boundary, Map<Integer, Long> from,
                           Consumer<ConsumerRecord<byte[], byte[]>> visitor) {
+            scans++;
             Runnable before = beforeScan;
             beforeScan = () -> {};
             before.run();

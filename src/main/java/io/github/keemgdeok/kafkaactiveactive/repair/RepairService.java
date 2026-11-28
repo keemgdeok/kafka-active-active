@@ -12,6 +12,15 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
+/**
+ * Bounded, full-history reconciliation between two independent Kafka deployments.
+ *
+ * <p>Each {@link #runOnce()} captures finite log boundaries (cluster ID, topic ID, partition offsets,
+ * and leader epochs), indexes all unique events up to those boundaries within configured entry and
+ * estimated-byte limits, and copies only missing events as v2 replicas to the peer. Runs fail
+ * closed on payload conflicts, topology/retention violations, log identity changes, or limit/deadline
+ * breaches. Run at most one repair owner per topic and close it at shutdown.
+ */
 public final class RepairService implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(RepairService.class.getName());
     private final RepairConfig config;
@@ -101,8 +110,12 @@ public final class RepairService implements AutoCloseable {
                 a.verify(boundaryA);
                 b.verify(boundaryB);
 
-                copyMissingRecords(a, b, boundaryA, index, 0, copied, deadline);
-                copyMissingRecords(b, a, boundaryB, index, 1, copied, deadline);
+                if (index.hasMissingOn(1)) {
+                    copyMissingRecords(a, b, boundaryA, index, 0, copied, deadline);
+                }
+                if (index.hasMissingOn(0)) {
+                    copyMissingRecords(b, a, boundaryB, index, 1, copied, deadline);
+                }
                 index.requireFullyCopied();
                 a.verify(boundaryA);
                 b.verify(boundaryB);

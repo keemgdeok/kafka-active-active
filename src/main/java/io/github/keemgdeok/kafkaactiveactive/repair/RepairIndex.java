@@ -9,6 +9,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 final class RepairIndex {
     private final RepairConfig config;
     private final Map<String, Entry> entries = new HashMap<>();
+    private final int[] missingOn = new int[2];
     private long bytes;
     private long records;
 
@@ -27,11 +28,19 @@ final class RepairIndex {
             entry = new Entry(value.hash(), record.partition());
             entries.put(value.id(), entry);
             bytes += cost;
+            missingOn[1 - side]++;
         } else {
             requireMatch(entry, value, record.partition());
+            if (!entry.present[side]) {
+                missingOn[side]--;
+            }
         }
         entry.present[side] = true;
         records++;
+    }
+
+    boolean hasMissingOn(int target) {
+        return missingOn[target] > 0;
     }
 
     boolean missingOnOtherSide(ConsumerRecord<byte[], byte[]> record, int source) {
@@ -48,7 +57,10 @@ final class RepairIndex {
         Value value = decode(record, config.maxEventBytes());
         Entry entry = entries.get(value.id());
         requireMatch(entry, value, record.partition());
-        entry.present[target] = true;
+        if (!entry.present[target]) {
+            entry.present[target] = true;
+            missingOn[target]--;
+        }
     }
 
     int size() { return entries.size(); }

@@ -37,6 +37,18 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 
+/**
+ * Key-routed publisher across two independent Kafka deployments.
+ *
+ * <p>Normal writes go to the preferred cluster for the event partition (partition 0 to cluster A,
+ * partition 1 to cluster B). If the preferred write fails or exceeds {@link PublishConfig#preferredAckTimeout()},
+ * the publisher attempts one fallback write to the same partition on the peer cluster.
+ *
+ * <p>Dual-store {@link PublishResult.Status#CONFIRMED} outcomes require either direct ACKs from both
+ * distinct clusters or one direct ACK paired with a verified replication ACK from the internal
+ * confirmation topic. Returned {@link PublishResult} values are immutable; late broker ACKs never
+ * rewrite a completed stage. Callers must call {@link #close()} at shutdown.
+ */
 public final class RoutedKafkaPublisher implements AutoCloseable {
     public static final String EVENT_ID_HEADER = EventCodec.EVENT_ID_HEADER;
     public static final String FORMAT_HEADER = EventCodec.FORMAT_HEADER;
@@ -92,7 +104,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         try {
             producerB = new KafkaProducer<>(b);
             publisher = new RoutedKafkaPublisher(config, producerA, producerB, System::nanoTime);
-            var replication = ReplicationConfig.defaults(config.topic());
+            var replication = readerConfig(config);
             publisher.readers = List.of(new AcknowledgementReader(publisher, 0, sourceA, sourceB, replication),
                     new AcknowledgementReader(publisher, 1, sourceB, sourceA, replication));
             publisher.readers.forEach(AcknowledgementReader::start);
@@ -109,6 +121,12 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    static ReplicationConfig readerConfig(PublishConfig config) {
+        var defaults = ReplicationConfig.defaults(config.topic());
+        return new ReplicationConfig(defaults.topic(), defaults.operationTimeout(), defaults.maxBatchRecords(),
+                config.maxEventBytes(), defaults.closeTimeout());
     }
 
     private static void closeAfterFailedOpen(Runnable close, RuntimeException failure) {
@@ -270,6 +288,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         private boolean sendFinished;
 
         private boolean settled() { return !scheduled || sendFinished; }
+        private boolean canReceiveReceipt() { return scheduled && generation != null; }
     }
 
     private final class Request {
@@ -328,7 +347,9 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
                     if (side == partition) { schedule(1 - side); }
                 }
                 if (ackCount() == 2) { freezeResponse("both storage ACKs confirmed"); }
-                else if (attempts[0].sendFinished && attempts[1].sendFinished && ackCount() == 0) {
+                else if (ackCount() == 1 && cannotConfirmSecondStore()) {
+                    freezeResponse("single storage ACK confirmed; peer confirmation unavailable");
+                } else if (attempts[0].sendFinished && attempts[1].sendFinished && ackCount() == 0) {
                     freezeResponse("no native write acknowledged");
                 }
             }
@@ -339,10 +360,10 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             if (responseFrozen) { return; }
             var attempt = attempts[side];
             if (clock.getAsLong() - deadline >= 0) { freezeResponse("deadline elapsed"); }
-            else if (!attempt.scheduled || !attempt.id.equals(ack.attempt())
+            else if (!attempt.canReceiveReceipt() || !attempt.id.equals(ack.attempt())
                     || !event.eventId().equals(ack.eventId()) || partition != ack.partition()
                     || !java.util.Arrays.equals(EventCodec.hash(event.key(), event.payload()), ack.hash())
-                    || attempt.generation == null || !attempt.generation.equals(actual)
+                    || !attempt.generation.equals(actual)
                     || !actual.source().equals(ack.source()) || !actual.target().equals(ack.target())) {
                 invalidReceipts.incrementAndGet();
             } else if (attempt.rawOffset == null) { attempt.earlyReceipt = ack; }
@@ -369,6 +390,10 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         private int ackCount() {
             return (attempts[0].outcome.delivery() == ACKNOWLEDGED ? 1 : 0)
                     + (attempts[1].outcome.delivery() == ACKNOWLEDGED ? 1 : 0);
+        }
+        private boolean cannotConfirmSecondStore() {
+            int acked = attempts[0].outcome.delivery() == ACKNOWLEDGED ? 0 : 1;
+            return !attempts[acked].canReceiveReceipt() && attempts[1 - acked].settled();
         }
         private boolean hasIndependentAckEvidence() {
             if (attempts[0].outcome.evidence() == PublishResult.Evidence.REPLICATION_ACK
