@@ -38,6 +38,7 @@ import org.apache.kafka.common.TopicPartition;
  */
 public final class ActiveKafkaConsumer implements AutoCloseable {
     private static final long IDLE_IDENTITY_CHECK_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
+    static final int SKIP_COMMIT_RECORD_THRESHOLD = 2_000;
     private static final System.Logger LOG = System.getLogger(ActiveKafkaConsumer.class.getName());
     private final Thread owner = Thread.currentThread();
     private final ConsumerSettings settings;
@@ -48,6 +49,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private final java.util.function.BiConsumer<Integer, CommitPoint> commitHook;
     private final LongSupplier peerRetryClock;
     private CompletionLedger peer;
+    private CompletionLedger.Snapshot peerBoundary;
     private Long retryPeerAfterNanos;
     private final Map<Integer, KafkaProducer<byte[], byte[]>> transactions = new HashMap<>();
     private CompletedIndex completed;
@@ -56,9 +58,14 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private Batch empty = new Batch(List.of());
     private boolean closed;
     private String fatal;
+    private final Map<Integer, Long> pendingSkipOffsets = new HashMap<>();
+    private long pendingSkipRecords;
+    private long skipCommitTransactions;
     private long filtered;
     private long delivered;
     private long lastIdentityCheckNanos;
+    private long lastPolicyCheckNanos;
+    private long lastPeerPolicyCheckNanos;
 
     public ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
                                Map<String, Object> peerProperties) {
@@ -87,7 +94,9 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         KafkaConsumer<byte[], byte[]> reader = null;
         try {
             inputTopicId = ledger.businessTopicId();
-            lastIdentityCheckNanos = System.nanoTime();
+            long now = System.nanoTime();
+            lastIdentityCheckNanos = now;
+            lastPolicyCheckNanos = now;
             var config = CompletionLedger.readerProperties(settings, activeProperties);
             config.put("group.id", settings.groupId());
             config.put("auto.offset.reset", "none");
@@ -120,12 +129,17 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             var records = new ArrayList<org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]>>();
             input.poll(timeout).forEach(records::add);
             if (records.isEmpty()) {
+                if (!pendingSkipOffsets.isEmpty()) {
+                    flushPendingSkipOffsets();
+                }
                 if (System.nanoTime() - lastIdentityCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS) {
                     verifyInputIdentity();
                 }
                 return empty = new Batch(List.of());
             }
-            verifyInputIdentity();
+            if (System.nanoTime() - lastIdentityCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS) {
+                verifyInputIdentity();
+            }
             Map<Integer, Long> ends = new HashMap<>();
             for (TopicPartition partition : input.assignment()) {
                 ends.put(partition.partition(), input.position(partition, settings.operationTimeout()));
@@ -133,8 +147,13 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             outstanding = new DeliveryWindow(records, ends, completed, settings.maxEventBytes());
             filtered += outstanding.filtered();
             if (outstanding.batch().isEmpty()) {
-                commit(outstanding.batch().processed()).toCompletableFuture().join();
-                requireUsable();
+                DeliveryWindow.Plan skipPlan = outstanding.plan(outstanding.batch().processed());
+                outstanding = null;
+                pendingSkipOffsets.putAll(skipPlan.next());
+                pendingSkipRecords += records.size();
+                if (pendingSkipRecords >= SKIP_COMMIT_RECORD_THRESHOLD) {
+                    flushPendingSkipOffsets();
+                }
                 return empty = new Batch(List.of());
             }
             delivered += outstanding.batch().records().size();
@@ -149,42 +168,24 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         requireUsable();
         if (outstanding == null) {
             if (empty.owns(batch) && batch.count() == 0) {
+                if (!pendingSkipOffsets.isEmpty()) {
+                    try {
+                        flushPendingSkipOffsets();
+                    } catch (RuntimeException failure) {
+                        return CompletableFuture.completedStage(new CommitResult(CommitResult.Status.UNKNOWN, Set.of(), Set.of()));
+                    }
+                }
                 return CompletableFuture.completedStage(new CommitResult(CommitResult.Status.CONFIRMED, Set.of(), Set.of()));
             }
             throw new IllegalArgumentException("no matching outstanding batch");
         }
         DeliveryWindow.Plan plan = outstanding.plan(batch);
+        Map<Integer, Long> offsetsToCommit = new HashMap<>(pendingSkipOffsets);
+        offsetsToCommit.putAll(plan.next());
         Set<String> local = new HashSet<>();
         List<CompletionMarker> committedMarkers = new ArrayList<>();
         try {
-            verifyInputIdentity();
-            ledger.verify(ledgerBoundary);
-            for (var entry : plan.next().entrySet()) {
-                int partition = entry.getKey();
-                TopicPartition topicPartition = new TopicPartition(settings.topic(), partition);
-                var producer = transactions.get(partition);
-                if (producer == null || !input.assignment().contains(topicPartition)) {
-                    throw new IllegalStateException("input partition no longer assigned");
-                }
-                var groupMetadata = input.groupMetadata();
-                if (groupMetadata.generationId() < 0 || groupMetadata.memberId().isBlank()) {
-                    throw new IllegalStateException("consumer no longer has valid group membership");
-                }
-                var markers = plan.markers().getOrDefault(partition, List.of());
-                producer.beginTransaction();
-                for (var marker : markers) { producer.send(marker.record(settings.completionTopic())); }
-                commitHook.accept(partition, CommitPoint.MARKERS_SENT);
-                producer.sendOffsetsToTransaction(Map.of(topicPartition,
-                        new OffsetAndMetadata(entry.getValue(), offsetMetadata())), groupMetadata);
-                commitHook.accept(partition, CommitPoint.OFFSETS_STAGED);
-                producer.commitTransaction();
-                commitHook.accept(partition, CommitPoint.LOCAL_COMMITTED);
-                for (var marker : markers) {
-                    completed.add(marker);
-                    local.add(marker.id());
-                    committedMarkers.add(marker);
-                }
-            }
+            commitPartitions(offsetsToCommit, plan.markers(), local, committedMarkers);
             for (var entry : plan.rewind().entrySet()) {
                 input.seek(new TopicPartition(settings.topic(), entry.getKey()), entry.getValue());
             }
@@ -199,6 +200,67 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         return CompletableFuture.completedStage(mirrorCompletions(local, committedMarkers));
     }
 
+    private void flushPendingSkipOffsets() {
+        if (pendingSkipOffsets.isEmpty()) { return; }
+        Map<Integer, Long> toCommit = Map.copyOf(pendingSkipOffsets);
+        try {
+            commitPartitions(toCommit, Map.of(), new HashSet<>(), new ArrayList<>());
+            skipCommitTransactions += toCommit.size();
+        } catch (RuntimeException failure) {
+            fatal = failure.getClass().getSimpleName();
+            closeTransactions();
+            LOG.log(System.Logger.Level.WARNING, "skipped-offset commit failed for group {0}; failure={1}",
+                    settings.groupId(), failure.toString());
+            throw failure;
+        }
+    }
+
+    private void commitPartitions(Map<Integer, Long> offsetsToCommit,
+                                  Map<Integer, List<CompletionMarker>> markersByPartition,
+                                  Set<String> local, List<CompletionMarker> committedMarkers) {
+        long now = System.nanoTime();
+        boolean fullPolicy = now - lastPolicyCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS;
+        ledger.verifyActiveCommit(ledgerBoundary, inputTopicId,
+                KafkaAccess.deadline(settings.operationTimeout()), fullPolicy);
+        lastIdentityCheckNanos = now;
+        if (fullPolicy) { lastPolicyCheckNanos = now; }
+        for (var entry : offsetsToCommit.entrySet()) {
+            int partition = entry.getKey();
+            TopicPartition topicPartition = new TopicPartition(settings.topic(), partition);
+            var producer = transactions.get(partition);
+            if (producer == null || !input.assignment().contains(topicPartition)) {
+                throw new IllegalStateException("input partition no longer assigned");
+            }
+            var groupMetadata = input.groupMetadata();
+            if (groupMetadata.generationId() < 0 || groupMetadata.memberId().isBlank()) {
+                throw new IllegalStateException("consumer no longer has valid group membership");
+            }
+            var markers = markersByPartition.getOrDefault(partition, List.of());
+            producer.beginTransaction();
+            for (var marker : markers) { producer.send(marker.record(settings.completionTopic())); }
+            commitHook.accept(partition, CommitPoint.MARKERS_SENT);
+            producer.sendOffsetsToTransaction(Map.of(topicPartition,
+                    new OffsetAndMetadata(entry.getValue(), offsetMetadata())), groupMetadata);
+            commitHook.accept(partition, CommitPoint.OFFSETS_STAGED);
+            producer.commitTransaction();
+            commitHook.accept(partition, CommitPoint.LOCAL_COMMITTED);
+            pendingSkipOffsets.remove(partition);
+            for (var marker : markers) {
+                completed.add(marker);
+                local.add(marker.id());
+                committedMarkers.add(marker);
+            }
+        }
+        if (pendingSkipOffsets.isEmpty()) {
+            pendingSkipRecords = 0;
+        }
+    }
+
+    long skipCommitTransactions() {
+        requireOwner();
+        return skipCommitTransactions;
+    }
+
     private CommitResult mirrorCompletions(Set<String> local, List<CompletionMarker> markers) {
         if (markers.isEmpty()) {
             return new CommitResult(CommitResult.Status.CONFIRMED, local, Set.of());
@@ -210,16 +272,20 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         long deadline = KafkaAccess.deadline(settings.operationTimeout());
         Set<String> mirrored = new HashSet<>();
         try {
-            if (peer == null) { peer = new CompletionLedger(settings, peerProperties, deadline); }
-            var snapshot = peer.snapshot(deadline);
-            if (snapshot.clusterId().equals(ledgerBoundary.clusterId())) {
-                throw new IllegalStateException("peer aliases the active Kafka cluster");
+            boolean openedPeer = peer == null;
+            if (openedPeer) {
+                peer = new CompletionLedger(settings, peerProperties, deadline);
+                peerBoundary = peer.snapshot(deadline);
+                if (peerBoundary.clusterId().equals(ledgerBoundary.clusterId())) {
+                    throw new IllegalStateException("peer aliases the active Kafka cluster");
+                }
+                lastPeerPolicyCheckNanos = System.nanoTime();
             }
-            for (var marker : markers) {
-                peer.append(marker, deadline);
-                mirrored.add(marker.id());
-            }
-            CompletionLedger.verify(snapshot, peer.snapshot(deadline));
+            peer.appendBatch(markers, deadline, mirrored);
+            long now = System.nanoTime();
+            boolean fullPeerPolicy = !openedPeer && now - lastPeerPolicyCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS;
+            peer.verifyPeer(peerBoundary, deadline, fullPeerPolicy);
+            if (fullPeerPolicy) { lastPeerPolicyCheckNanos = now; }
         } catch (RuntimeException unavailable) {
             LOG.log(System.Logger.Level.INFO, "completion peer unavailable for group {0}; local IDs={1}; failure={2}",
                     settings.groupId(), local.size(), unavailable.toString());
@@ -227,6 +293,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 try { peer.close(); } catch (RuntimeException ignored) { }
                 peer = null;
             }
+            peerBoundary = null;
             if (mirrored.isEmpty() && timedOut(unavailable)) {
                 retryPeerAfterNanos = peerRetryClock.getAsLong() + settings.operationTimeout().toNanos();
             }
@@ -273,6 +340,9 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     @Override public void close() {
         requireOwner();
         if (closed) { return; }
+        if (!pendingSkipOffsets.isEmpty() && fatal == null && outstanding == null) {
+            try { flushPendingSkipOffsets(); } catch (RuntimeException ignored) { }
+        }
         closed = true;
         try { input.close(CloseOptions.timeout(settings.operationTimeout())); }
         finally {
@@ -299,15 +369,19 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 outstanding = null;
             }
             for (TopicPartition partition : partitions) {
+                pendingSkipOffsets.remove(partition.partition());
                 var producer = transactions.remove(partition.partition());
                 if (producer != null) { producer.close(Duration.ZERO); }
             }
+            if (pendingSkipOffsets.isEmpty()) { pendingSkipRecords = 0; }
         }
         @Override public void onPartitionsLost(Collection<TopicPartition> partitions) { onPartitionsRevoked(partitions); }
         @Override public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
             for (TopicPartition partition : partitions) {
+                pendingSkipOffsets.remove(partition.partition());
                 transactions.computeIfAbsent(partition.partition(), ledger::transactionProducer);
             }
+            if (pendingSkipOffsets.isEmpty()) { pendingSkipRecords = 0; }
             ledgerBoundary = ledger.snapshot();
             completed = ledger.replay(ledgerBoundary, partitions.stream().map(TopicPartition::partition)
                     .collect(java.util.stream.Collectors.toSet()));

@@ -71,7 +71,7 @@ class NetworkFaultTest {
             writer.commitTransaction();
             var batch = awaitBatch(consumer);
             assertEquals(events.size() - 1, batch.records().size());
-            var delay = KAFKA.proxyB.toxics().latency("slow-completion-acks", ToxicDirection.DOWNSTREAM, 250);
+            var delay = KAFKA.proxyB.toxics().timeout("slow-completion-acks", ToxicDirection.UPSTREAM, 0);
             try {
                 var result = consumer.commit(batch.processed()).toCompletableFuture();
                 assertTrue(result.isDone());
@@ -81,12 +81,49 @@ class NetworkFaultTest {
                 assertTrue(commit.peerConfirmedIds().size() < commit.locallyCompletedIds().size());
                 assertTrue(commit.locallyCompletedIds().containsAll(commit.peerConfirmedIds()));
             } finally {
+                KAFKA.proxyB.disable();
                 delay.remove();
+                KAFKA.proxyB.enable();
             }
         }
         var repair = new CompletionReplicator(settings, KAFKA.aDirect(), KAFKA.bDirect()).runOnce();
         assertEquals(events.size(), repair.completedIds());
         assertTrue(repair.copiedToB() > 0);
+    }
+
+    @Test void pipelinedPeerMirroringConfirmsMultiRecordBatchUnderModerateLatency() throws Exception {
+        String topic = "pipelined-peer-" + UUID.randomUUID();
+        KAFKA.createTopic(topic);
+        var settings = settings(topic);
+        var events = EventDataset.generate(20, 0, true);
+        var writerConfig = KafkaAccess.writer(KAFKA.aDirect(), settings.operationTimeout(), settings.maxEventBytes());
+        writerConfig.put("transactional.id", topic);
+        writerConfig.put("linger.ms", 100);
+        try (var writer = new KafkaProducer<byte[], byte[]>(writerConfig);
+             var consumer = new ActiveKafkaConsumer(settings, KAFKA.aDirect(), KAFKA.bProxied())) {
+            writer.initTransactions();
+            writer.beginTransaction();
+            writer.send(EventCodec.raw(topic, events.getFirst(), UUID.randomUUID())).get(5, TimeUnit.SECONDS);
+            writer.commitTransaction();
+            assertEquals(CommitResult.Status.CONFIRMED,
+                    consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join().status());
+            writer.beginTransaction();
+            for (var event : events.subList(1, events.size())) {
+                writer.send(EventCodec.raw(topic, event, UUID.randomUUID()));
+            }
+            writer.commitTransaction();
+            var batch = awaitBatch(consumer);
+            assertEquals(events.size() - 1, batch.records().size());
+            var delay = KAFKA.proxyB.toxics().latency("moderate-completion-acks", ToxicDirection.DOWNSTREAM, 250);
+            try {
+                var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+                assertEquals(CommitResult.Status.CONFIRMED, commit.status());
+                assertEquals(batch.records().size(), commit.locallyCompletedIds().size());
+                assertEquals(commit.locallyCompletedIds(), commit.peerConfirmedIds());
+            } finally {
+                delay.remove();
+            }
+        }
     }
 
     private static Batch awaitBatch(ActiveKafkaConsumer consumer) {

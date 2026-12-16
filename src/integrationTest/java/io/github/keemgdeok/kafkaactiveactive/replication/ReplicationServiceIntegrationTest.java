@@ -287,7 +287,9 @@ class ReplicationServiceIntegrationTest {
         var release = new CountDownLatch(1);
         var firstCommit = new AtomicBoolean();
         var firstBatchSize = new java.util.concurrent.atomic.AtomicInteger();
-        for (int i = 0; i < 3; i++) {
+        int prefixSize = ReplicationService.TARGET_PIPELINE_SIZE;
+        int totalRecords = prefixSize + 3;
+        for (int i = 0; i < totalRecords; i++) {
             write(PAIR.aProperties(), EventCodec.raw(topic,
                     new Event("slow-" + i, "kafka", new byte[] {(byte) i}), UUID.randomUUID()));
         }
@@ -309,12 +311,12 @@ class ReplicationServiceIntegrationTest {
             service.start();
             assertTrue(committedPrefix.await(15, TimeUnit.SECONDS), service.status().toString());
             try {
-                assertEquals(3, firstBatchSize.get(), "fixture must exercise an actual partial batch");
-                assertEquals(1, read(PAIR.bProperties(), topic).size());
-                assertEquals(1, NativeLog.awaitVisibleCount(PAIR.aProperties(), config.confirmationTopic(),1).size());
+                assertEquals(totalRecords, firstBatchSize.get(), "fixture must exercise an actual partial batch");
+                assertEquals(prefixSize, read(PAIR.bProperties(), topic).size());
+                assertEquals(prefixSize, NativeLog.awaitVisibleCount(PAIR.aProperties(), config.confirmationTopic(), prefixSize).size());
             } finally { release.countDown(); }
-            await(() -> service.status().aToB().committedOffsets().getOrDefault(0, 0L) == 3, service);
-            assertEquals(3, read(PAIR.bProperties(), topic).size(), "committed prefix must not be copied again");
+            await(() -> service.status().aToB().committedOffsets().getOrDefault(0, 0L) == totalRecords, service);
+            assertEquals(totalRecords, read(PAIR.bProperties(), topic).size(), "committed prefix must not be copied again");
         } finally { release.countDown(); }
     }
 

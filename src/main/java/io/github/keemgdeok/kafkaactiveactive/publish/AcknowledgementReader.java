@@ -13,6 +13,7 @@ import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationConfig;
 
 final class AcknowledgementReader {
     record Generation(LogIdentity source, LogIdentity target) {}
+    private record ProbeResult(Generation generation, LogIdentity ackId) {}
     private static final long PROBE_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private final RoutedKafkaPublisher owner;
     private final int side;
@@ -71,8 +72,9 @@ final class AcknowledgementReader {
                 var reader = new KafkaConsumer<byte[], byte[]>(KafkaAccess.reader(source,
                         config.operationTimeout(), 100, config.maxEventBytes()));
                 consumer = reader;
-                var generation = generation(from, to);
-                var ackId = from.identity(config.confirmationTopic(), KafkaAccess.deadline(config.operationTimeout()), false);
+                var initial = probe(from, to, true);
+                var generation = initial.generation();
+                var ackId = initial.ackId();
                 var partitions = List.of(new TopicPartition(config.confirmationTopic(), 0),
                         new TopicPartition(config.confirmationTopic(), 1));
                 reader.assign(partitions);
@@ -85,15 +87,14 @@ final class AcknowledgementReader {
                 lastOffsets.putAll(starts);
                 owner.observe(side, generation);
                 failure = null;
-                long probe = System.nanoTime() + PROBE_INTERVAL_NANOS;
+                long nextFullProbe = System.nanoTime() + PROBE_INTERVAL_NANOS;
                 while (!closed.get()) {
                     var records = reader.poll(Duration.ofMillis(100));
-                    if (owner.hasMatchingPending(records) || System.nanoTime() >= probe) {
-                        var current = generation(from, to);
-                        var currentAck = from.identity(config.confirmationTopic(),
-                                KafkaAccess.deadline(config.operationTimeout()), false);
-                        if (!generation.equals(current) || !ackId.equals(currentAck)) { break; }
-                        probe = System.nanoTime() + PROBE_INTERVAL_NANOS;
+                    boolean fullDue = System.nanoTime() >= nextFullProbe;
+                    if (fullDue || owner.hasMatchingPending(records)) {
+                        var current = probe(from, to, fullDue);
+                        if (!generation.equals(current.generation()) || !ackId.equals(current.ackId())) { break; }
+                        if (fullDue) { nextFullProbe = System.nanoTime() + PROBE_INTERVAL_NANOS; }
                     }
                     for (var record : records) {
                         owner.receipt(side, record, generation);
@@ -116,11 +117,17 @@ final class AcknowledgementReader {
             }
         }
     }
-    private Generation generation(KafkaAccess sourceAccess, KafkaAccess targetAccess) {
+    private ProbeResult probe(KafkaAccess sourceAccess, KafkaAccess targetAccess, boolean fullBusinessChecks) {
         long end = KafkaAccess.deadline(config.operationTimeout());
-        var sourceId = sourceAccess.identity(config.topic(), end, true);
-        var targetId = targetAccess.identity(config.topic(), end, true);
+        var pendingSource = sourceAccess.beginIdentities(
+                List.of(config.topic(), config.confirmationTopic()),
+                fullBusinessChecks ? config.topic() : null);
+        var pendingTarget = targetAccess.beginIdentity(config.topic(), fullBusinessChecks);
+        var sourceIds = pendingSource.finishAll(end);
+        var targetId = pendingTarget.finish(end);
+        var sourceId = sourceIds.get(config.topic());
+        var ackId = sourceIds.get(config.confirmationTopic());
         config.groupId(sourceId, targetId);
-        return new Generation(sourceId, targetId);
+        return new ProbeResult(new Generation(sourceId, targetId), ackId);
     }
 }
