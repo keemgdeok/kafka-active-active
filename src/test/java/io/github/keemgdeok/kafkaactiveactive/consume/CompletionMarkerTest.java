@@ -147,6 +147,12 @@ class CompletionMarkerTest {
         assertThrows(IllegalArgumentException.class,
                 () -> new CompletionReplicator(ConsumerSettings.defaults("events", "g"), validA, blockedB));
         assertThrows(IllegalArgumentException.class,
+                () -> new GroupTransition(ConsumerSettings.defaults("events", "g"), nullBootstrap, validB, () -> true));
+        assertThrows(IllegalArgumentException.class,
+                () -> new GroupTransition(ConsumerSettings.defaults("events", "g"), validB, validB, () -> true));
+        assertThrows(IllegalArgumentException.class,
+                () -> new GroupTransition(ConsumerSettings.defaults("events", "g"), validA, blockedB, () -> true));
+        assertThrows(IllegalArgumentException.class,
                 () -> new io.github.keemgdeok.kafkaactiveactive.repair.RepairService(
                         io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig.defaults("events"),
                         java.util.Map.of("bootstrap.servers", "localhost:19092", "partitioner.class", "custom"), validB));
