@@ -86,6 +86,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         this.commitHook = commitHook;
         this.peerRetryClock = peerRetryClock;
         KafkaAccess.requireIndependentBootstraps(activeProperties, peerProperties);
+        KafkaAccess.writer(peerProperties, settings.operationTimeout(), settings.maxEventBytes());
         this.peerProperties = Map.copyOf(peerProperties);
         ledger = new CompletionLedger(settings, activeProperties);
         KafkaConsumer<byte[], byte[]> reader = null;

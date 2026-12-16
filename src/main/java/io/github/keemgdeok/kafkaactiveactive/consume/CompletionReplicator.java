@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
@@ -17,8 +18,10 @@ public final class CompletionReplicator {
     private final Map<String, Object> clusterB;
 
     public CompletionReplicator(ConsumerSettings settings, Map<String, Object> clusterA, Map<String, Object> clusterB) {
-        this.settings = settings;
+        this.settings = Objects.requireNonNull(settings, "settings");
         KafkaAccess.requireIndependentBootstraps(clusterA, clusterB);
+        KafkaAccess.writer(clusterA, settings.operationTimeout(), settings.maxEventBytes());
+        KafkaAccess.writer(clusterB, settings.operationTimeout(), settings.maxEventBytes());
         this.clusterA = Map.copyOf(clusterA);
         this.clusterB = Map.copyOf(clusterB);
     }
@@ -87,22 +90,23 @@ public final class CompletionReplicator {
             } else if (!existing.marker.matches(marker)) {
                 throw new IllegalStateException("completion ID/key/payload conflict");
             }
-            existing.present[side] = true;
+            existing.presentMask |= (byte) (1 << side);
         }
 
         int size() { return entries.size(); }
 
         List<CompletionMarker> missingOn(int targetSide) {
+            int bit = 1 << targetSide;
             var missing = new ArrayList<CompletionMarker>();
             for (var entry : entries.values()) {
-                if (!entry.present[targetSide]) { missing.add(entry.marker); }
+                if ((entry.presentMask & bit) == 0) { missing.add(entry.marker); }
             }
             return missing;
         }
 
         private static final class Entry {
             private final CompletionMarker marker;
-            private final boolean[] present = new boolean[2];
+            private byte presentMask;
             private Entry(CompletionMarker marker) { this.marker = marker; }
         }
     }

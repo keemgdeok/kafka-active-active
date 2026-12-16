@@ -124,7 +124,10 @@ class CompletionMarkerTest {
 
         var nullBootstrap = new java.util.HashMap<String, Object>();
         nullBootstrap.put("bootstrap.servers", null);
+        var validA = java.util.Map.<String, Object>of("bootstrap.servers", "localhost:19092");
         var validB = java.util.Map.<String, Object>of("bootstrap.servers", "localhost:29092");
+        var blockedB = java.util.Map.<String, Object>of(
+                "bootstrap.servers", "localhost:29092", "partitioner.class", "custom");
         assertThrows(IllegalArgumentException.class,
                 () -> io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.requireIndependentBootstraps(nullBootstrap, validB));
         assertThrows(IllegalArgumentException.class,
@@ -133,9 +136,16 @@ class CompletionMarkerTest {
         assertThrows(IllegalArgumentException.class,
                 () -> io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.requireIndependentBootstraps(validB, validB));
         assertThrows(IllegalArgumentException.class,
+                () -> io.github.keemgdeok.kafkaactiveactive.publish.RoutedKafkaPublisher.open(
+                        io.github.keemgdeok.kafkaactiveactive.publish.PublishConfig.defaults("events"), nullBootstrap, validB));
+        assertThrows(IllegalArgumentException.class,
                 () -> new ActiveKafkaConsumer(ConsumerSettings.defaults("events", "g"), nullBootstrap, validB));
         assertThrows(IllegalArgumentException.class,
+                () -> new ActiveKafkaConsumer(ConsumerSettings.defaults("events", "g"), validA, blockedB));
+        assertThrows(IllegalArgumentException.class,
                 () -> new CompletionReplicator(ConsumerSettings.defaults("events", "g"), validB, validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> new CompletionReplicator(ConsumerSettings.defaults("events", "g"), validA, blockedB));
         assertThrows(IllegalArgumentException.class,
                 () -> new io.github.keemgdeok.kafkaactiveactive.repair.RepairService(
                         io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig.defaults("events"),

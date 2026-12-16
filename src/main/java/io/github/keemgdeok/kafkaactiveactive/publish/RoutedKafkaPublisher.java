@@ -97,9 +97,9 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
     public static RoutedKafkaPublisher open(PublishConfig config, Map<String, Object> clusterA,
                                           Map<String, Object> clusterB) {
         Objects.requireNonNull(config, "config");
+        KafkaAccess.requireIndependentBootstraps(clusterA, clusterB);
         var sourceA = Map.copyOf(clusterA);
         var sourceB = Map.copyOf(clusterB);
-        KafkaAccess.requireIndependentBootstraps(sourceA, sourceB);
         var a = producerProperties(config, sourceA);
         var b = producerProperties(config, sourceB);
         Producer<byte[], byte[]> producerA = new KafkaProducer<>(a);
