@@ -327,6 +327,58 @@ class ActiveKafkaConsumerIntegrationTest {
         assertEquals(seededMarkers, reconciled.copiedToB());
     }
 
+    @Test void skippingManyCompletedRecordsCoalescesEmptyTransactionsAndAdvancesOffsets() throws Exception {
+        String topic = "skip-coalesce-" + UUID.randomUUID();
+        KAFKA.createTopic(topic);
+        String group = "group-" + UUID.randomUUID();
+        int skippedCount = 500;
+        var settings = new ConsumerSettings(topic, group, Duration.ofSeconds(5), 25,
+                10_000, 16L * 1024 * 1024, 1_024, Duration.ofSeconds(30));
+
+        try (var ledger = new CompletionLedger(settings, KAFKA.aProperties());
+             var producer = new org.apache.kafka.clients.producer.KafkaProducer<byte[], byte[]>(
+                     io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                             KAFKA.aProperties(), Duration.ofSeconds(10), 1_024))) {
+            for (int i = 0; i < skippedCount; i++) {
+                String key = (i % 2 == 0) ? "kafka" : "hello";
+                var event = new Event("skip-" + i, key, new byte[] {(byte) i});
+                producer.send(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.raw(topic, event, UUID.randomUUID()));
+                var hash = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.hash(event.key(), event.payload());
+                producer.send(new CompletionMarker(event.eventId(), event.partition(), hash)
+                        .record(settings.completionTopic()));
+            }
+            producer.flush();
+        }
+
+        try (var consumer = new ActiveKafkaConsumer(settings, KAFKA.aProperties(), KAFKA.bProperties())) {
+            awaitFiltered(consumer, skippedCount);
+            assertEquals(0, consumer.status().deliveredEvents());
+            // Flush on tail idle poll or close should commit in at most 2 partition transactions (not 40+)
+            assertTrue(consumer.poll(Duration.ofMillis(100)).isEmpty());
+            assertTrue(consumer.skipCommitTransactions() <= 2,
+                    () -> "expected coalesced skip commits, got " + consumer.skipCommitTransactions());
+
+            var fresh = new Event("fresh-after-skip", "kafka", new byte[] {99});
+            try (var producer = new org.apache.kafka.clients.producer.KafkaProducer<byte[], byte[]>(
+                    io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                            KAFKA.aProperties(), Duration.ofSeconds(10), 1_024))) {
+                producer.send(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.raw(topic, fresh, UUID.randomUUID()))
+                        .get(10, TimeUnit.SECONDS);
+            }
+            var batch = awaitBatch(consumer);
+            assertEquals(List.of(fresh.eventId()), batch.records().stream().map(d -> d.event().eventId()).toList());
+            assertEquals(CommitResult.Status.CONFIRMED,
+                    consumer.commit(batch.processed()).toCompletableFuture().join().status());
+        }
+
+        try (Admin admin = Admin.create(KAFKA.aProperties())) {
+            var offsets = admin.listConsumerGroupOffsets(settings.groupId()).partitionsToOffsetAndMetadata()
+                    .get(10, TimeUnit.SECONDS);
+            assertEquals(251L, offsets.get(new TopicPartition(topic, 0)).offset());
+            assertEquals(250L, offsets.get(new TopicPartition(topic, 1)).offset());
+        }
+    }
+
     private static ConsumerSettings scenario() throws Exception {
         String topic = "consumer-" + UUID.randomUUID();
         KAFKA.createTopic(topic);
