@@ -24,8 +24,8 @@ public final class CompletionReplicator {
             if (boundaryA.clusterId().equals(boundaryB.clusterId())) {
                 throw new IllegalArgumentException("completion replication requires independent clusters");
             }
-            var indexA = a.replay(boundaryA);
-            var indexB = b.replay(boundaryB);
+            var indexA = a.replay(boundaryA, java.util.Set.of(0, 1), deadline);
+            var indexB = b.replay(boundaryB, java.util.Set.of(0, 1), deadline);
             var union = new CompletedIndex(settings);
             indexA.markers().forEach(union::add);
             indexB.markers().forEach(union::add);

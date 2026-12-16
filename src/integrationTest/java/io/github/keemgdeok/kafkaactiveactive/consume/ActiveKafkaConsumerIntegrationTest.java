@@ -276,6 +276,57 @@ class ActiveKafkaConsumerIntegrationTest {
         }
     }
 
+    @Test void coldReplayUsesDedicatedReplayTimeoutAndHandlesMultiThousandMarkerHistory() throws Exception {
+        String topic = "replay-" + UUID.randomUUID();
+        KAFKA.createTopic(topic);
+        String group = "group-" + UUID.randomUUID();
+        int seededMarkers = 2_500;
+        var baseSettings = new ConsumerSettings(topic, group, Duration.ofSeconds(1), 10,
+                10_000, 16L * 1024 * 1024, 1_024, Duration.ofSeconds(30));
+
+        var completedEvent = event("done-0", (byte) 1);
+        var freshEvent = event("fresh-0", (byte) 2);
+        publish(baseSettings, List.of(completedEvent, freshEvent));
+
+        try (var ledger = new CompletionLedger(baseSettings, KAFKA.aProperties());
+             var producer = new org.apache.kafka.clients.producer.KafkaProducer<byte[], byte[]>(
+                     io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                             KAFKA.aProperties(), Duration.ofSeconds(10), 1_024))) {
+            var completedHash = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.hash(
+                    completedEvent.key(), completedEvent.payload());
+            producer.send(new CompletionMarker(completedEvent.eventId(), completedEvent.partition(), completedHash)
+                    .record(baseSettings.completionTopic()));
+            for (int i = 1; i < seededMarkers; i++) {
+                int partition = i % 2;
+                var hash = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.hash(
+                        "k-" + i, new byte[] {(byte) i});
+                producer.send(new CompletionMarker("hist-" + i, partition, hash)
+                        .record(baseSettings.completionTopic()));
+            }
+            producer.flush();
+
+            var boundary = ledger.snapshot();
+            long alreadyElapsed = System.nanoTime() - 1;
+            var expired = assertThrows(IllegalStateException.class,
+                    () -> ledger.replay(boundary, Set.of(0, 1), alreadyElapsed));
+            assertTrue(expired.getMessage().contains("completion replay deadline elapsed"));
+        }
+
+        try (var consumer = new ActiveKafkaConsumer(baseSettings, KAFKA.aProperties(), KAFKA.bProperties())) {
+            var batch = awaitBatch(consumer);
+            assertEquals(List.of(freshEvent.eventId()),
+                    batch.records().stream().map(d -> d.event().eventId()).toList());
+            assertEquals(seededMarkers, consumer.status().completedIds());
+            assertEquals(1, consumer.status().filteredRecords());
+            assertEquals(CommitResult.Status.CONFIRMED,
+                    consumer.commit(batch.processed()).toCompletableFuture().join().status());
+        }
+
+        var reconciled = new CompletionReplicator(baseSettings, KAFKA.aProperties(), KAFKA.bProperties()).runOnce();
+        assertEquals(seededMarkers + 1, reconciled.completedIds());
+        assertEquals(seededMarkers, reconciled.copiedToB());
+    }
+
     private static ConsumerSettings scenario() throws Exception {
         String topic = "consumer-" + UUID.randomUUID();
         KAFKA.createTopic(topic);
