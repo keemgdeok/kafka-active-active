@@ -1,6 +1,7 @@
 package io.github.keemgdeok.kafkaactiveactive.repair;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,15 +19,15 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.CloseOptions;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.ConfigResource;
-import org.apache.kafka.common.serialization.ByteArrayDeserializer;
-import org.apache.kafka.common.serialization.ByteArraySerializer;
 
 final class KafkaRepairLog implements RepairLog {
+    static final int SCAN_MAX_POLL_RECORDS = 2_000;
+    private static final Duration RPC_TIMEOUT = Duration.ofSeconds(5);
     private final RepairConfig config;
     private final Deadline deadline;
     private final Admin admin;
@@ -37,39 +38,14 @@ final class KafkaRepairLog implements RepairLog {
     KafkaRepairLog(RepairConfig config, Map<String, Object> properties, Deadline deadline) {
         this.config = config;
         this.deadline = deadline;
-        Map<String, Object> adminProperties = new HashMap<>(properties);
-        adminProperties.put("request.timeout.ms", 1_000);
-        adminProperties.put("default.api.timeout.ms", 5_000);
-        admin = Admin.create(adminProperties);
+        admin = Admin.create(KafkaAccess.adminProperties(properties, Duration.ofSeconds(1), RPC_TIMEOUT));
         KafkaConsumer<byte[], byte[]> reader = null;
         try {
-            Map<String, Object> consumerProperties = new HashMap<>(properties);
-            consumerProperties.put("key.deserializer", ByteArrayDeserializer.class.getName());
-            consumerProperties.put("value.deserializer", ByteArrayDeserializer.class.getName());
-            consumerProperties.put("enable.auto.commit", false);
-            consumerProperties.put("auto.offset.reset", "none");
-            consumerProperties.put("isolation.level", "read_committed");
-            consumerProperties.put("allow.auto.create.topics", false);
-            consumerProperties.put("max.poll.records", 100);
-            consumerProperties.put("fetch.max.bytes", KafkaAccess.FETCH_MAX_BYTES);
-            consumerProperties.put("max.partition.fetch.bytes", config.maxEventBytes() + EventConstraints.RECORD_OVERHEAD_BYTES);
-            consumerProperties.put("default.api.timeout.ms", 5_000);
-            reader = new KafkaConsumer<>(consumerProperties);
+            reader = new KafkaConsumer<>(KafkaAccess.reader(properties, Duration.ofSeconds(1), RPC_TIMEOUT,
+                    SCAN_MAX_POLL_RECORDS, config.maxEventBytes(), "none"));
             consumer = reader;
-            Map<String, Object> producerProperties = new HashMap<>(properties);
-            producerProperties.put("key.serializer", ByteArraySerializer.class.getName());
-            producerProperties.put("value.serializer", ByteArraySerializer.class.getName());
-            producerProperties.put("acks", "all");
-            producerProperties.put("enable.idempotence", true);
-            producerProperties.put("max.in.flight.requests.per.connection", 1);
-            producerProperties.put("retries", Integer.MAX_VALUE);
-            producerProperties.put("linger.ms", 0);
-            producerProperties.put("max.block.ms", Math.min(1_000L, config.runTimeout().toMillis()));
-            producerProperties.put("request.timeout.ms", 1_000);
-            producerProperties.put("delivery.timeout.ms", 5_000);
-            producerProperties.put("buffer.memory", KafkaAccess.PRODUCER_BUFFER_BYTES);
-            producerProperties.put("max.request.size", config.maxEventBytes() + EventConstraints.RECORD_OVERHEAD_BYTES);
-            producer = new KafkaProducer<>(producerProperties);
+            producer = new KafkaProducer<>(KafkaAccess.writer(properties, RPC_TIMEOUT,
+                    Duration.ofMillis(Math.min(1_000L, config.runTimeout().toMillis())), config.maxEventBytes()));
             partitions = List.of(new TopicPartition(config.topic(), 0), new TopicPartition(config.topic(), 1));
         } catch (RuntimeException failure) {
             if (reader != null) {
@@ -151,12 +127,26 @@ final class KafkaRepairLog implements RepairLog {
 
     @Override
     public void append(ConsumerRecord<byte[], byte[]> record) {
+        appendBatch(List.of(record), ignored -> {});
+    }
+
+    @Override
+    public void appendBatch(List<ConsumerRecord<byte[], byte[]>> records,
+                            Consumer<ConsumerRecord<byte[], byte[]>> onAcked) {
         deadline.remaining();
-        var copy = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.replica(
-                config.topic(), record, config.maxEventBytes());
-        var ack = await(producer.send(copy));
-        if (!ack.hasOffset()) {
-            throw new RepairException(RepairException.Reason.CLIENT_FAILURE, "repair append returned no offset");
+        var pending = new ArrayList<Map.Entry<ConsumerRecord<byte[], byte[]>, Future<RecordMetadata>>>(records.size());
+        for (var record : records) {
+            deadline.remaining();
+            var copy = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.replica(
+                    config.topic(), record, config.maxEventBytes());
+            pending.add(Map.entry(record, producer.send(copy)));
+        }
+        for (var entry : pending) {
+            var ack = await(entry.getValue());
+            if (!ack.hasOffset()) {
+                throw new RepairException(RepairException.Reason.CLIENT_FAILURE, "repair append returned no offset");
+            }
+            onAcked.accept(entry.getKey());
         }
     }
 

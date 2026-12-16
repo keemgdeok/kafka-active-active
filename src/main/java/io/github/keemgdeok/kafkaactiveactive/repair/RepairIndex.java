@@ -43,14 +43,14 @@ final class RepairIndex {
         return missingOn[target] > 0;
     }
 
-    boolean missingOnOtherSide(ConsumerRecord<byte[], byte[]> record, int source) {
+    String missingIdOnOtherSide(ConsumerRecord<byte[], byte[]> record, int source) {
         Value value = decode(record, config.maxEventBytes());
         Entry entry = entries.get(value.id());
         if (entry == null) {
             throw new RepairException(RepairException.Reason.LOG_CHANGED, "record was not in the captured index");
         }
         requireMatch(entry, value, record.partition());
-        return entry.present[source] && !entry.present[1 - source];
+        return entry.present[source] && !entry.present[1 - source] ? value.id() : null;
     }
 
     void copied(ConsumerRecord<byte[], byte[]> record, int target) {

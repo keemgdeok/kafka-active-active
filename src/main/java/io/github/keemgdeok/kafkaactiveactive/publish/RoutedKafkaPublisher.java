@@ -8,7 +8,6 @@ import static io.github.keemgdeok.kafkaactiveactive.publish.PublishResult.Status
 import static io.github.keemgdeok.kafkaactiveactive.publish.PublishResult.Status.UNKNOWN;
 
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -33,9 +32,7 @@ import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationConfig;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
-import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.RecordMetadata;
-import org.apache.kafka.common.serialization.ByteArraySerializer;
 
 /**
  * Key-routed publisher across two independent Kafka deployments.
@@ -102,12 +99,9 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         Objects.requireNonNull(config, "config");
         var sourceA = Map.copyOf(clusterA);
         var sourceB = Map.copyOf(clusterB);
+        KafkaAccess.requireIndependentBootstraps(sourceA, sourceB);
         var a = producerProperties(config, sourceA);
         var b = producerProperties(config, sourceB);
-        if (Objects.equals(a.get(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG),
-                b.get(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG))) {
-            throw new IllegalArgumentException("A and B must have independent bootstrap configurations");
-        }
         Producer<byte[], byte[]> producerA = new KafkaProducer<>(a);
         Producer<byte[], byte[]> producerB = null;
         RoutedKafkaPublisher publisher = null;
@@ -165,29 +159,8 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
     }
 
     static Map<String, Object> producerProperties(PublishConfig config, Map<String, Object> nativeConfig) {
-        Map<String, Object> properties = new HashMap<>(Objects.requireNonNull(nativeConfig, "nativeConfig"));
-        if (!properties.containsKey(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG)) {
-            throw new IllegalArgumentException("bootstrap.servers is required for each cluster");
-        }
-        properties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
-        properties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
-        properties.put(ProducerConfig.ACKS_CONFIG, "all");
-        properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
-        properties.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
-        properties.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
-        properties.put(ProducerConfig.LINGER_MS_CONFIG, 0);
-        properties.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 1_000);
-        properties.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
-                (int) Math.max(1_000, config.timeout().toMillis()));
-        properties.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, Math.min(1_000L, config.timeout().toMillis()));
-        properties.put(ProducerConfig.BUFFER_MEMORY_CONFIG, KafkaAccess.PRODUCER_BUFFER_BYTES);
-        properties.put(ProducerConfig.MAX_REQUEST_SIZE_CONFIG, config.maxEventBytes() + EventConstraints.RECORD_OVERHEAD_BYTES);
-        if (properties.containsKey(ProducerConfig.TRANSACTIONAL_ID_CONFIG)
-                || properties.containsKey(ProducerConfig.INTERCEPTOR_CLASSES_CONFIG)
-                || properties.containsKey("partitioner.class")) {
-            throw new IllegalArgumentException("transactions, interceptors and custom partitioners are unsupported");
-        }
-        return properties;
+        return KafkaAccess.writer(nativeConfig, config.timeout(),
+                Duration.ofMillis(Math.min(1_000L, config.timeout().toMillis())), config.maxEventBytes());
     }
 
     public synchronized CompletionStage<PublishResult> send(Event event) {

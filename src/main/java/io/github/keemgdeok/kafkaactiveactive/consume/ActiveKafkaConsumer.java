@@ -85,11 +85,8 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         this.settings = settings;
         this.commitHook = commitHook;
         this.peerRetryClock = peerRetryClock;
+        KafkaAccess.requireIndependentBootstraps(activeProperties, peerProperties);
         this.peerProperties = Map.copyOf(peerProperties);
-        if (!activeProperties.containsKey("bootstrap.servers") || !peerProperties.containsKey("bootstrap.servers")
-                || activeProperties.get("bootstrap.servers").equals(peerProperties.get("bootstrap.servers"))) {
-            throw new IllegalArgumentException("active and peer configurations must be independent");
-        }
         ledger = new CompletionLedger(settings, activeProperties);
         KafkaConsumer<byte[], byte[]> reader = null;
         try {

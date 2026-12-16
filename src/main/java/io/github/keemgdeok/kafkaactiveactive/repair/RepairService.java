@@ -1,6 +1,9 @@
 package io.github.keemgdeok.kafkaactiveactive.repair;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -12,6 +15,10 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
+import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
+import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+
 /**
  * Bounded, full-history reconciliation between two independent Kafka deployments.
  *
@@ -22,6 +29,8 @@ import java.util.function.LongSupplier;
  * breaches. Run at most one repair owner per topic and close it at shutdown.
  */
 public final class RepairService implements AutoCloseable {
+    private static final int COPY_BATCH_RECORDS = 64;
+    private static final long COPY_BATCH_BYTES = 1024L * 1024;
     private static final System.Logger LOG = System.getLogger(RepairService.class.getName());
     private final RepairConfig config;
     private final Function<RepairLog.Deadline, RepairLog> openA;
@@ -35,15 +44,20 @@ public final class RepairService implements AutoCloseable {
     private boolean started;
 
     public RepairService(RepairConfig config, Map<String, Object> clusterA, Map<String, Object> clusterB) {
-        this(config, factory(config, clusterA), factory(config, clusterB), System::nanoTime);
+        this(config, validatedFactory(config, clusterA, clusterB, true),
+                validatedFactory(config, clusterA, clusterB, false), System::nanoTime);
+    }
+
+    private static Function<RepairLog.Deadline, RepairLog> validatedFactory(
+            RepairConfig config, Map<String, Object> clusterA, Map<String, Object> clusterB, boolean first) {
+        if (first) { KafkaAccess.requireIndependentBootstraps(clusterA, clusterB); }
+        return factory(config, first ? clusterA : clusterB);
     }
 
     private static Function<RepairLog.Deadline, RepairLog> factory(RepairConfig config, Map<String, Object> values) {
+        KafkaAccess.writer(values, Duration.ofSeconds(5),
+                Duration.ofMillis(Math.min(1_000L, config.runTimeout().toMillis())), config.maxEventBytes());
         Map<String, Object> properties = Map.copyOf(values);
-        if (!properties.containsKey("bootstrap.servers") || properties.containsKey("interceptor.classes")
-                || properties.containsKey("transactional.id")) {
-            throw new IllegalArgumentException("bootstrap.servers required; interceptors and transactions unsupported");
-        }
         return deadline -> new KafkaRepairLog(config, properties, deadline);
     }
 
@@ -164,14 +178,34 @@ public final class RepairService implements AutoCloseable {
 
     private static void copyMissingRecords(RepairLog source, RepairLog target, RepairReport.LogBoundary boundary,
                              RepairIndex index, int side, long[] copied, RepairLog.Deadline deadline) {
+        var pending = new ArrayList<ConsumerRecord<byte[], byte[]>>(COPY_BATCH_RECORDS);
+        var queued = new HashSet<String>();
+        long[] pendingBytes = new long[1];
+        Runnable flush = () -> {
+            if (pending.isEmpty()) { return; }
+            target.appendBatch(pending, acked -> {
+                index.copied(acked, 1 - side);
+                copied[1 - side]++;
+            });
+            pending.clear();
+            queued.clear();
+            pendingBytes[0] = 0;
+        };
         source.scan(boundary, Map.of(0, 0L, 1, 0L), record -> {
             deadline.remaining();
-            if (index.missingOnOtherSide(record, side)) {
-                target.append(record);
-                index.copied(record, 1 - side);
-                copied[1 - side]++;
+            String id = index.missingIdOnOtherSide(record, side);
+            if (id != null && !queued.contains(id)) {
+                long bytes = (long) record.key().length + record.value().length + EventConstraints.RECORD_OVERHEAD_BYTES;
+                if (!pending.isEmpty() && (pending.size() >= COPY_BATCH_RECORDS
+                        || pendingBytes[0] + bytes > COPY_BATCH_BYTES)) {
+                    flush.run();
+                }
+                queued.add(id);
+                pending.add(record);
+                pendingBytes[0] += bytes;
             }
         });
+        flush.run();
     }
 
     private void requireOpen() {

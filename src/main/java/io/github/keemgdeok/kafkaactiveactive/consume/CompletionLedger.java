@@ -1,13 +1,13 @@
 package io.github.keemgdeok.kafkaactiveactive.consume;
 
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
@@ -26,8 +26,6 @@ import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.TopicExistsException;
-import org.apache.kafka.common.serialization.ByteArrayDeserializer;
-import org.apache.kafka.common.serialization.ByteArraySerializer;
 
 final class CompletionLedger implements AutoCloseable {
     static final int REPLAY_MAX_POLL_RECORDS = 2_000;
@@ -47,11 +45,8 @@ final class CompletionLedger implements AutoCloseable {
 
     private CompletionLedger(ConsumerSettings settings, Map<String, Object> properties, LongSupplier deadline) {
         this.settings = settings;
+        KafkaAccess.writer(properties, settings.operationTimeout(), settings.maxEventBytes());
         this.properties = Map.copyOf(properties);
-        if (!properties.containsKey("bootstrap.servers") || properties.containsKey("interceptor.classes")
-                || properties.containsKey("transactional.id")) {
-            throw new IllegalArgumentException("bootstrap required; interceptors/transactional.id are SDK-owned");
-        }
         admin = Admin.create(adminProperties(settings, properties));
         KafkaConsumer<byte[], byte[]> opened = null;
         try {
@@ -199,6 +194,12 @@ final class CompletionLedger implements AutoCloseable {
 
     CompletedIndex replay(Snapshot boundary, java.util.Set<Integer> owned, long deadline) {
         var index = new CompletedIndex(settings);
+        replay(boundary, owned, deadline, index::add);
+        return index;
+    }
+
+    void replay(Snapshot boundary, java.util.Set<Integer> owned, long deadline,
+                Consumer<CompletionMarker> visitor) {
         var assigned = partitions().stream().filter(partition -> owned.contains(partition.partition())).toList();
         reader.assign(assigned);
         assigned.forEach(partition -> reader.seek(partition, boundary.beginning().get(partition)));
@@ -207,7 +208,7 @@ final class CompletionLedger implements AutoCloseable {
             if (wait.compareTo(Duration.ofMillis(100)) > 0) { wait = Duration.ofMillis(100); }
             for (var record : reader.poll(wait)) {
                 if (record.offset() < boundary.end().get(new TopicPartition(record.topic(), record.partition()))) {
-                    index.add(CompletionMarker.decode(record, settings.maxEventBytes()));
+                    visitor.accept(CompletionMarker.decode(record, settings.maxEventBytes()));
                 }
             }
         }
@@ -218,7 +219,6 @@ final class CompletionLedger implements AutoCloseable {
         if (assigned.stream().anyMatch(partition -> !boundary.end().get(partition).equals(current.end().get(partition)))) {
             throw new IllegalStateException("completion history changed during replay; retry after writers are fenced/stopped");
         }
-        return index;
     }
 
     private boolean hasRemaining(List<TopicPartition> assigned, Snapshot boundary, long deadline) {
@@ -357,46 +357,22 @@ final class CompletionLedger implements AutoCloseable {
     }
 
     static Map<String, Object> ledgerReaderProperties(ConsumerSettings settings, Map<String, Object> nativeConfig) {
-        var config = readerProperties(settings, nativeConfig);
-        config.put("max.poll.records", Math.max(settings.maxBatchRecords(), REPLAY_MAX_POLL_RECORDS));
-        return config;
+        return KafkaAccess.reader(nativeConfig, Duration.ofSeconds(1), settings.operationTimeout(),
+                Math.max(settings.maxBatchRecords(), REPLAY_MAX_POLL_RECORDS), settings.maxEventBytes(), "earliest");
     }
 
     static Map<String, Object> readerProperties(ConsumerSettings settings, Map<String, Object> nativeConfig) {
-        var config = adminProperties(settings, nativeConfig);
-        config.put("key.deserializer", ByteArrayDeserializer.class.getName());
-        config.put("value.deserializer", ByteArrayDeserializer.class.getName());
-        config.put("enable.auto.commit", false);
-        config.put("auto.offset.reset", "earliest");
-        config.put("isolation.level", "read_committed");
-        config.put("allow.auto.create.topics", false);
-        config.put("max.poll.records", settings.maxBatchRecords());
-        config.put("fetch.max.bytes", KafkaAccess.FETCH_MAX_BYTES);
-        config.put("max.partition.fetch.bytes", settings.maxEventBytes() + EventConstraints.RECORD_OVERHEAD_BYTES);
-        return config;
+        return KafkaAccess.reader(nativeConfig, Duration.ofSeconds(1), settings.operationTimeout(),
+                settings.maxBatchRecords(), settings.maxEventBytes(), "earliest");
     }
 
     static Map<String, Object> adminProperties(ConsumerSettings settings, Map<String, Object> nativeConfig) {
-        var config = new HashMap<String, Object>(nativeConfig);
-        config.put("request.timeout.ms", 1_000);
-        config.put("default.api.timeout.ms", (int) settings.operationTimeout().toMillis());
-        return config;
+        return KafkaAccess.adminProperties(nativeConfig, Duration.ofSeconds(1), settings.operationTimeout());
     }
 
     private static Map<String, Object> writerProperties(ConsumerSettings settings, Map<String, Object> nativeConfig) {
-        var config = adminProperties(settings, nativeConfig);
-        config.put("key.serializer", ByteArraySerializer.class.getName());
-        config.put("value.serializer", ByteArraySerializer.class.getName());
-        config.put("acks", "all");
-        config.put("enable.idempotence", true);
-        config.put("max.in.flight.requests.per.connection", 5);
-        config.put("retries", Integer.MAX_VALUE);
-        config.put("max.block.ms", settings.operationTimeout().toMillis());
-        config.put("linger.ms", 0);
-        config.put("delivery.timeout.ms", (int) settings.operationTimeout().toMillis());
-        config.put("buffer.memory", KafkaAccess.PRODUCER_BUFFER_BYTES);
-        config.put("max.request.size", settings.maxEventBytes() + EventConstraints.RECORD_OVERHEAD_BYTES);
-        return config;
+        return KafkaAccess.writer(nativeConfig, settings.operationTimeout(), settings.operationTimeout(),
+                settings.maxEventBytes());
     }
 
     private <T> T await(Future<T> future) {

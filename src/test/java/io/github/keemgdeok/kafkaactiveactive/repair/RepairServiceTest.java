@@ -118,6 +118,24 @@ class RepairServiceTest {
     }
 
     @Test
+    void batchedCopyDeduplicatesAcrossBatchBoundaries() {
+        for (int i = 0; i < 70; i++) {
+            a.add("evt-" + i, i % 2 == 0 ? "kafka" : "hello", "v-" + i);
+            if (i == 64) {
+                a.add("evt-64", "kafka", "v-64");
+            }
+        }
+        try (var repair = service(200, 1_000_000)) {
+            var report = repair.runOnce();
+            assertEquals(70, report.uniqueEvents());
+            assertEquals(71, report.indexedRecords());
+            assertEquals(70, report.copiedToB());
+            assertEquals(70, b.records.size());
+            assertEquals(0, repair.runOnce().copiedToB());
+        }
+    }
+
+    @Test
     void entryLimitOrByteLimitStopsBeforeCopying() {
         a.add("one", "kafka", "1");
         a.add("two", "hello", "2");

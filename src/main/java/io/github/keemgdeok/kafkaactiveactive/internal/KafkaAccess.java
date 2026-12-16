@@ -5,6 +5,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -31,11 +32,32 @@ public final class KafkaAccess implements AutoCloseable {
 
     private final Admin admin;
     public KafkaAccess(Map<String, Object> properties, Duration timeout) {
-        var values = new HashMap<>(properties);
-        if (!values.containsKey("bootstrap.servers")) { throw new IllegalArgumentException("bootstrap.servers required"); }
-        values.put("request.timeout.ms", (int) timeout.toMillis());
-        values.put("default.api.timeout.ms", (int) timeout.toMillis());
-        admin = Admin.create(values);
+        admin = Admin.create(adminProperties(properties, timeout, timeout));
+    }
+
+    public static void requireBootstrap(Map<String, Object> properties) {
+        Objects.requireNonNull(properties, "properties");
+        Object value = properties.get("bootstrap.servers");
+        if (!(value instanceof String bootstrap) || bootstrap.isBlank()) {
+            throw new IllegalArgumentException("bootstrap.servers must not be blank");
+        }
+    }
+
+    public static void requireIndependentBootstraps(Map<String, Object> first, Map<String, Object> second) {
+        requireBootstrap(first);
+        requireBootstrap(second);
+        if (Objects.equals(first.get("bootstrap.servers"), second.get("bootstrap.servers"))) {
+            throw new IllegalArgumentException("independent bootstrap configurations required");
+        }
+    }
+
+    public static Map<String, Object> adminProperties(Map<String, Object> supplied,
+                                                      Duration requestTimeout, Duration apiTimeout) {
+        requireBootstrap(supplied);
+        var values = new HashMap<>(supplied);
+        values.put("request.timeout.ms", (int) requestTimeout.toMillis());
+        values.put("default.api.timeout.ms", (int) apiTimeout.toMillis());
+        return values;
     }
     public LogIdentity identity(String topic, long deadline, boolean business) {
         return beginIdentity(topic, business).finish(deadline);
@@ -164,25 +186,37 @@ public final class KafkaAccess implements AutoCloseable {
     }
     public static Map<String, Object> reader(Map<String, Object> supplied, Duration timeout,
                                              int batch, int maxEventBytes) {
-        var config = new HashMap<>(supplied);
+        var config = reader(supplied, timeout, timeout, batch, maxEventBytes, "none");
+        config.putIfAbsent("session.timeout.ms", 6_000);
+        config.putIfAbsent("heartbeat.interval.ms", 500);
+        config.putIfAbsent("max.poll.interval.ms", 120_000);
+        return config;
+    }
+
+    public static Map<String, Object> reader(Map<String, Object> supplied, Duration requestTimeout,
+                                             Duration apiTimeout, int batch, int maxEventBytes,
+                                             String autoOffsetReset) {
+        var config = adminProperties(supplied, requestTimeout, apiTimeout);
         if (config.containsKey("interceptor.classes")) { throw new IllegalArgumentException("interceptors unsupported"); }
         config.put("key.deserializer", ByteArrayDeserializer.class.getName());
         config.put("value.deserializer", ByteArrayDeserializer.class.getName());
         config.put("enable.auto.commit", false);
-        config.put("auto.offset.reset", "none");
+        config.put("auto.offset.reset", autoOffsetReset);
         config.put("isolation.level", "read_committed");
         config.put("allow.auto.create.topics", false);
         config.put("max.poll.records", batch);
-        config.putIfAbsent("session.timeout.ms", 6_000);
-        config.putIfAbsent("heartbeat.interval.ms", 500);
-        config.putIfAbsent("max.poll.interval.ms", 120_000);
         config.put("fetch.max.bytes", FETCH_MAX_BYTES);
         config.put("max.partition.fetch.bytes", maxEventBytes + EventConstraints.RECORD_OVERHEAD_BYTES);
-        config.put("default.api.timeout.ms", (int) timeout.toMillis());
-        config.put("request.timeout.ms", (int) timeout.toMillis());
         return config;
     }
+
     public static Map<String, Object> writer(Map<String, Object> supplied, Duration timeout, int maxEventBytes) {
+        return writer(supplied, timeout, timeout, maxEventBytes);
+    }
+
+    public static Map<String, Object> writer(Map<String, Object> supplied, Duration deliveryTimeout,
+                                             Duration maxBlockTimeout, int maxEventBytes) {
+        requireBootstrap(supplied);
         var config = new HashMap<>(supplied);
         if (config.containsKey("interceptor.classes") || config.containsKey("transactional.id")
                 || config.containsKey("partitioner.class")) {
@@ -192,10 +226,12 @@ public final class KafkaAccess implements AutoCloseable {
         config.put("value.serializer", ByteArraySerializer.class.getName());
         config.put("acks", "all");
         config.put("enable.idempotence", true);
+        config.put("max.in.flight.requests.per.connection", 5);
+        config.put("retries", Integer.MAX_VALUE);
         config.put("linger.ms", 0);
         config.put("request.timeout.ms", 1_000);
-        config.put("delivery.timeout.ms", (int) Math.max(1_000, timeout.toMillis()));
-        config.put("max.block.ms", timeout.toMillis());
+        config.put("delivery.timeout.ms", (int) Math.max(1_000L, deliveryTimeout.toMillis()));
+        config.put("max.block.ms", maxBlockTimeout.toMillis());
         config.put("buffer.memory", PRODUCER_BUFFER_BYTES);
         config.put("max.request.size", maxEventBytes + EventConstraints.RECORD_OVERHEAD_BYTES);
         return config;
