@@ -203,10 +203,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         }
         Request request = new Request(event);
         active.add(request);
-        request.deadlineTask = timer.schedule(request::expire, config.timeout().toNanos(), TimeUnit.NANOSECONDS);
-        request.fallbackTask = timer.schedule(request::fallbackIfNeeded,
-                config.preferredAckTimeout().toNanos(), TimeUnit.NANOSECONDS);
-        request.schedule(request.partition);
+        request.start();
         return request.response.minimalCompletionStage();
     }
 
@@ -320,6 +317,12 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             deadline = admittedAt + config.timeout().toNanos();
             fallbackAt = admittedAt + config.preferredAckTimeout().toNanos();
         }
+        private synchronized void start() {
+            deadlineTask = timer.schedule(this::expire, config.timeout().toNanos(), TimeUnit.NANOSECONDS);
+            fallbackTask = timer.schedule(this::fallbackIfNeeded,
+                    config.preferredAckTimeout().toNanos(), TimeUnit.NANOSECONDS);
+            schedule(partition);
+        }
         private synchronized boolean canDispatch() {
             return !closed && !responseFrozen && clock.getAsLong() - deadline < 0;
         }
@@ -403,7 +406,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         }
         private boolean cannotConfirmSecondStore() {
             int acked = attempts[0].outcome.delivery() == ACKNOWLEDGED ? 0 : 1;
-            return !attempts[acked].canReceiveReceipt() && attempts[1 - acked].settled();
+            return !attempts[acked].canReceiveReceipt();
         }
         private boolean hasIndependentAckEvidence() {
             if (attempts[0].outcome.evidence() == PublishResult.Evidence.REPLICATION_ACK

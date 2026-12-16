@@ -218,21 +218,61 @@ class RoutedKafkaPublisherTest {
         receipt(0, ack(raw, EVENT, 0, 4)); expire();
         assertEquals(result, response.join());
     }
-    @Test void fallbackAckResolvesDegradedOncePreferredFailsAndPeerReaderIsUnavailable() throws Exception {
+    @Test void fallbackAckResolvesDegradedImmediatelyWhenPeerReaderIsUnavailableWhileRetainingPermit() throws Exception {
+        publisher.observe(0, null);
         publisher.observe(1, null);
         var response = publisher.send(EVENT).toCompletableFuture();
         a.next();
         fallback();
         b.next();
         b.completeNext();
-        assertFalse(response.isDone(), "must still wait while preferred write is in flight");
-        a.errorNext(new TimeoutException());
         var result = response.get(2, TimeUnit.SECONDS);
         assertEquals(ACCEPTED_DEGRADED, result.status());
-        assertEquals(PublishResult.Delivery.FAILED, result.clusterA().delivery());
-        assertEquals("TimeoutException", result.clusterA().errorType());
+        assertEquals(PublishResult.Delivery.UNCONFIRMED, result.clusterA().delivery());
+        assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterB().evidence());
+        assertEquals(1, publisher.pendingRequests(), "permit must remain held until preferred send settles");
+        a.completeNext();
+        assertEquals(0, publisher.pendingRequests());
+        assertEquals(result, response.join());
+    }
+    @Test void fallbackAckWaitsForSecondDirectAckWhenBothReadersAreReady() throws Exception {
+        var response = publisher.send(EVENT).toCompletableFuture();
+        a.next();
+        fallback();
+        b.next();
+        b.completeNext();
+        assertFalse(response.isDone(), "must wait for preferred ACK or replica confirmation when generations exist");
+        a.completeNext();
+        var result = response.get(2, TimeUnit.SECONDS);
+        assertEquals(CONFIRMED, result.status());
+        assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterA().evidence());
         assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, result.clusterB().evidence());
         assertEquals(0, publisher.pendingRequests());
+    }
+    @Test void shortDeadlinePublishCancelsTimersCleanlyUnderConcurrentSends() throws Exception {
+        var left = new ControlledProducer();
+        var right = new ControlledProducer();
+        var fast = new PublishConfig("events", Duration.ofMillis(10), 16, 128,
+                Duration.ofMillis(200), Duration.ofMillis(3));
+        try (var concurrent = new RoutedKafkaPublisher(fast, left, right, System::nanoTime)) {
+            concurrent.observe(0, AB);
+            concurrent.observe(1, BA);
+            var futures = new java.util.ArrayList<CompletableFuture<PublishResult>>();
+            for (int i = 0; i < 16; i++) {
+                futures.add(concurrent.send(new Event("fast-" + i, "kafka", new byte[] {1})).toCompletableFuture());
+            }
+            for (var future : futures) {
+                var result = future.get(2, TimeUnit.SECONDS);
+                assertEquals(UNKNOWN, result.status());
+            }
+            while (!left.history().isEmpty() && left.completeNext()) { }
+            while (!right.history().isEmpty() && right.completeNext()) { }
+            long waitUntil = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            while (concurrent.pendingRequests() > 0 && System.nanoTime() < waitUntil) {
+                Thread.sleep(10);
+            }
+            assertEquals(0, concurrent.pendingRequests());
+        }
     }
     @Test void readerConfigPropagatesCustomMaxEventBytes() {
         var custom = new PublishConfig("events", Duration.ofSeconds(5), 16, 2_000_000, Duration.ofSeconds(5));
