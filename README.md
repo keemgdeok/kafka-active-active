@@ -4,7 +4,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-Java 21 SDK for two independent Kafka deployments. Routes writes by key, replicates records to the same partition on the peer, and filters completed events.
+Java 21 SDK for two independent single-node Kafka deployments (`RF=1` each). Routes writes by key, replicates records to the same partition on the peer, and filters completed events.
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Java usage](#java-usage) · [Delivery guarantees](#delivery-guarantees)
 
@@ -24,9 +24,19 @@ In `build/reports/demo/events.jsonl`, both `audit` entries should show `unique_e
 
 ## How it works
 
+This SDK targets environments limited to **exactly two independent Kafka nodes** (for example, two hosts or two sites with no third failure domain for a quorum voter).
+
+| Topology | Recommended approach |
+|---|---|
+| 1 node | Single Kafka broker; no active-active SDK needed |
+| 3+ nodes (or 2 brokers + 3rd-site controller witness) | Native KRaft cluster with quorum failover |
+| Exactly 2 nodes / 2 sites (no 3rd voter) | Two independent single-node Kafkas (`RF=1` each) connected with this SDK |
+
+A single 2-node KRaft cluster requires a 2/2 quorum, so losing either node stops the cluster. Running two independent single-node deployments trades quorum consensus for availability on the surviving node; `RF=1` per topic is a direct consequence of each deployment having one broker.
+
 ![RAW routing to A.P0 and B.P1, replication between Kafka A and B, active consumption from A, and a dashed consumer path from B after a manual switch](assets/kafka-routing-consumer-switch.svg)
 
-If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. Each consumer group reads both partitions on one Kafka at a time.
+If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. Each consumer group reads both partitions on one Kafka at a time. Automatic consumer promotion, cross-cluster distributed transactions, strict per-key ordering during faults, protection against losing the sole surviving copy, and external-sink exactly-once delivery are out of scope.
 
 ## Java usage
 
