@@ -48,6 +48,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private final java.util.function.BiConsumer<Integer, CommitPoint> commitHook;
     private final LongSupplier peerRetryClock;
     private CompletionLedger peer;
+    private CompletionLedger.Snapshot peerBoundary;
     private Long retryPeerAfterNanos;
     private final Map<Integer, KafkaProducer<byte[], byte[]>> transactions = new HashMap<>();
     private CompletedIndex completed;
@@ -59,6 +60,8 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private long filtered;
     private long delivered;
     private long lastIdentityCheckNanos;
+    private long lastPolicyCheckNanos;
+    private long lastPeerPolicyCheckNanos;
 
     public ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
                                Map<String, Object> peerProperties) {
@@ -87,7 +90,9 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         KafkaConsumer<byte[], byte[]> reader = null;
         try {
             inputTopicId = ledger.businessTopicId();
-            lastIdentityCheckNanos = System.nanoTime();
+            long now = System.nanoTime();
+            lastIdentityCheckNanos = now;
+            lastPolicyCheckNanos = now;
             var config = CompletionLedger.readerProperties(settings, activeProperties);
             config.put("group.id", settings.groupId());
             config.put("auto.offset.reset", "none");
@@ -125,7 +130,9 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 }
                 return empty = new Batch(List.of());
             }
-            verifyInputIdentity();
+            if (System.nanoTime() - lastIdentityCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS) {
+                verifyInputIdentity();
+            }
             Map<Integer, Long> ends = new HashMap<>();
             for (TopicPartition partition : input.assignment()) {
                 ends.put(partition.partition(), input.position(partition, settings.operationTimeout()));
@@ -157,8 +164,12 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         Set<String> local = new HashSet<>();
         List<CompletionMarker> committedMarkers = new ArrayList<>();
         try {
-            verifyInputIdentity();
-            ledger.verify(ledgerBoundary);
+            long now = System.nanoTime();
+            boolean fullPolicy = now - lastPolicyCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS;
+            ledger.verifyActiveCommit(ledgerBoundary, inputTopicId,
+                    KafkaAccess.deadline(settings.operationTimeout()), fullPolicy);
+            lastIdentityCheckNanos = now;
+            if (fullPolicy) { lastPolicyCheckNanos = now; }
             for (var entry : plan.next().entrySet()) {
                 int partition = entry.getKey();
                 TopicPartition topicPartition = new TopicPartition(settings.topic(), partition);
@@ -210,16 +221,23 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         long deadline = KafkaAccess.deadline(settings.operationTimeout());
         Set<String> mirrored = new HashSet<>();
         try {
-            if (peer == null) { peer = new CompletionLedger(settings, peerProperties, deadline); }
-            var snapshot = peer.snapshot(deadline);
-            if (snapshot.clusterId().equals(ledgerBoundary.clusterId())) {
-                throw new IllegalStateException("peer aliases the active Kafka cluster");
+            boolean openedPeer = peer == null;
+            if (openedPeer) {
+                peer = new CompletionLedger(settings, peerProperties, deadline);
+                peerBoundary = peer.snapshot(deadline);
+                if (peerBoundary.clusterId().equals(ledgerBoundary.clusterId())) {
+                    throw new IllegalStateException("peer aliases the active Kafka cluster");
+                }
+                lastPeerPolicyCheckNanos = System.nanoTime();
             }
             for (var marker : markers) {
                 peer.append(marker, deadline);
                 mirrored.add(marker.id());
             }
-            CompletionLedger.verify(snapshot, peer.snapshot(deadline));
+            long now = System.nanoTime();
+            boolean fullPeerPolicy = !openedPeer && now - lastPeerPolicyCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS;
+            peer.verifyPeer(peerBoundary, deadline, fullPeerPolicy);
+            if (fullPeerPolicy) { lastPeerPolicyCheckNanos = now; }
         } catch (RuntimeException unavailable) {
             LOG.log(System.Logger.Level.INFO, "completion peer unavailable for group {0}; local IDs={1}; failure={2}",
                     settings.groupId(), local.size(), unavailable.toString());
@@ -227,6 +245,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 try { peer.close(); } catch (RuntimeException ignored) { }
                 peer = null;
             }
+            peerBoundary = null;
             if (mirrored.isEmpty() && timedOut(unavailable)) {
                 retryPeerAfterNanos = peerRetryClock.getAsLong() + settings.operationTimeout().toNanos();
             }

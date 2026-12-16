@@ -120,23 +120,73 @@ final class CompletionLedger implements AutoCloseable {
     }
 
     private Snapshot snapshot(LongSupplier deadline) {
-        var description = await(admin.describeTopics(List.of(settings.completionTopic())).allTopicNames(),
-                deadline.getAsLong()).get(settings.completionTopic());
+        var resource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var topicFuture = admin.describeTopics(List.of(settings.completionTopic())).allTopicNames();
+        var configFuture = admin.describeConfigs(List.of(resource)).all();
+        var clusterFuture = admin.describeCluster().clusterId();
+        var description = await(topicFuture, deadline.getAsLong()).get(settings.completionTopic());
         if (description.partitions().size() != EventConstraints.PARTITION_COUNT
                 || description.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
             throw new IllegalStateException("completion topic must have two RF=1 partitions");
         }
-        var resource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
-        var config = await(admin.describeConfigs(List.of(resource)).all(), deadline.getAsLong()).get(resource);
+        verifyCompletionConfig(await(configFuture, deadline.getAsLong()).get(resource));
+        var partitions = partitions();
+        return new Snapshot(await(clusterFuture, deadline.getAsLong()),
+                description.topicId().toString(),
+                reader.beginningOffsets(partitions, remaining(deadline.getAsLong())),
+                reader.endOffsets(partitions, remaining(deadline.getAsLong())));
+    }
+
+    private static void verifyCompletionConfig(org.apache.kafka.clients.admin.Config config) {
         if (!"compact".equals(config.get("cleanup.policy").value())
                 || !"-1".equals(config.get("retention.ms").value()) || !"-1".equals(config.get("retention.bytes").value())) {
             throw new IllegalStateException("completion topic must retain compacted history without deletion");
         }
-        var partitions = partitions();
-        return new Snapshot(await(admin.describeCluster().clusterId(), deadline.getAsLong()),
-                description.topicId().toString(),
-                reader.beginningOffsets(partitions, remaining(deadline.getAsLong())),
-                reader.endOffsets(partitions, remaining(deadline.getAsLong())));
+    }
+
+    void verifyActiveCommit(Snapshot boundary, String expectedBusinessTopicId, long deadline, boolean fullPolicyCheck) {
+        var resource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var topicsFuture = admin.describeTopics(List.of(settings.topic(), settings.completionTopic())).allTopicNames();
+        var clusterFuture = admin.describeCluster().clusterId();
+        var configFuture = fullPolicyCheck ? admin.describeConfigs(List.of(resource)).all() : null;
+        var descriptions = await(topicsFuture, deadline);
+        var business = descriptions.get(settings.topic());
+        if (business.partitions().size() != EventConstraints.PARTITION_COUNT
+                || business.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
+            throw new IllegalStateException("business topic must have two RF=1 partitions");
+        }
+        if (!expectedBusinessTopicId.equals(business.topicId().toString())) {
+            throw new IllegalStateException("business topic identity changed; consumer recovery is required");
+        }
+        var completion = descriptions.get(settings.completionTopic());
+        if (completion.partitions().size() != EventConstraints.PARTITION_COUNT
+                || completion.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
+            throw new IllegalStateException("completion topic must have two RF=1 partitions");
+        }
+        if (fullPolicyCheck) {
+            verifyCompletionConfig(await(configFuture, deadline).get(resource));
+        }
+        String clusterId = await(clusterFuture, deadline);
+        var ends = reader.endOffsets(partitions(), remaining(deadline));
+        verify(boundary, new Snapshot(clusterId, completion.topicId().toString(), Map.of(), ends));
+    }
+
+    void verifyPeer(Snapshot boundary, long deadline, boolean fullPolicyCheck) {
+        var resource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var topicFuture = admin.describeTopics(List.of(settings.completionTopic())).allTopicNames();
+        var clusterFuture = admin.describeCluster().clusterId();
+        var configFuture = fullPolicyCheck ? admin.describeConfigs(List.of(resource)).all() : null;
+        var completion = await(topicFuture, deadline).get(settings.completionTopic());
+        if (completion.partitions().size() != EventConstraints.PARTITION_COUNT
+                || completion.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
+            throw new IllegalStateException("completion topic must have two RF=1 partitions");
+        }
+        if (fullPolicyCheck) {
+            verifyCompletionConfig(await(configFuture, deadline).get(resource));
+        }
+        String clusterId = await(clusterFuture, deadline);
+        var ends = reader.endOffsets(partitions(), remaining(deadline));
+        verify(boundary, new Snapshot(clusterId, completion.topicId().toString(), Map.of(), ends));
     }
 
     CompletedIndex replay(Snapshot boundary) {

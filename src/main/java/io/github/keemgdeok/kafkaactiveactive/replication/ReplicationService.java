@@ -139,8 +139,10 @@ public final class ReplicationService implements AutoCloseable {
                     try (var source = new KafkaAccess(sourceProperties, config.operationTimeout());
                          var target = new KafkaAccess(targetProperties, config.operationTimeout())) {
                         long end = deadline(config.operationTimeout());
-                        var sourceId = source.identity(config.topic(), end, true);
-                        var targetId = target.identity(config.topic(), end, true);
+                        var pendingSource = source.beginIdentity(config.topic(), true);
+                        var pendingTarget = target.beginIdentity(config.topic(), true);
+                        var sourceId = pendingSource.finish(end);
+                        var targetId = pendingTarget.finish(end);
                         config.groupId(sourceId, targetId);
                         publish(State.CONNECTING, sourceId, targetId, Map.of(), null);
                         source.confirmationTopic(config, end);
@@ -193,18 +195,18 @@ public final class ReplicationService implements AutoCloseable {
                 ConsumerRecords<byte[], byte[]> records;
                 try { records = session.consumer.poll(Duration.ofMillis(250)); }
                 catch (org.apache.kafka.clients.consumer.InvalidOffsetException invalid) {
-                    requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()));
+                    requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()), true);
                     throw invalid;
                 }
                 if (records.isEmpty()) {
                     if (System.nanoTime() >= nextProbe) {
-                        requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()));
+                        requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()), true);
                         nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
                     }
                     continue;
                 }
                 if (System.nanoTime() >= nextProbe) {
-                    requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()));
+                    requireSameLogIdentities(source, target, session, deadline(config.operationTimeout()), true);
                     nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
                 }
                 var first = records.iterator().next();
@@ -257,8 +259,9 @@ public final class ReplicationService implements AutoCloseable {
                         }
                     }
                     long end = deadline(config.operationTimeout());
-                    requireSameLogIdentities(source, target, session, end);
-                    nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
+                    boolean fullProbe = System.nanoTime() >= nextProbe;
+                    requireSameLogIdentities(source, target, session, end, fullProbe);
+                    if (fullProbe) { nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS; }
                     commitSourceProgress(session, acknowledgements, progress, lastHandled, end);
                 }
                 if (handled < records.count()) {
@@ -305,9 +308,12 @@ public final class ReplicationService implements AutoCloseable {
             publish(State.RUNNING, session.sourceId, session.targetId, offsets, null);
         }
 
-        private void requireSameLogIdentities(KafkaAccess source, KafkaAccess target, Session session, long end) {
-            if (!session.sourceId.equals(source.identity(config.topic(), end, true))
-                    || !session.targetId.equals(target.identity(config.topic(), end, true))) {
+        private void requireSameLogIdentities(KafkaAccess source, KafkaAccess target, Session session,
+                                              long end, boolean fullBusinessChecks) {
+            var pendingSource = source.beginIdentity(config.topic(), fullBusinessChecks);
+            var pendingTarget = target.beginIdentity(config.topic(), fullBusinessChecks);
+            if (!session.sourceId.equals(pendingSource.finish(end))
+                    || !session.targetId.equals(pendingTarget.finish(end))) {
                 throw new GenerationChanged();
             }
         }
@@ -340,7 +346,8 @@ public final class ReplicationService implements AutoCloseable {
                     consumer.subscribe(List.of(config.topic()), new ConsumerRebalanceListener() {
                         @Override public void onPartitionsRevoked(Collection<TopicPartition> partitions) {}
                         @Override public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
-                            requireSameLogIdentities(sourceAccess, targetAccess, Session.this, deadline(config.operationTimeout()));
+                            requireSameLogIdentities(sourceAccess, targetAccess, Session.this,
+                                    deadline(config.operationTimeout()), true);
                             var offsets = consumer.committed(java.util.Set.copyOf(partitions), config.operationTimeout());
                             var beginnings = consumer.beginningOffsets(partitions, config.operationTimeout());
                             var ends = consumer.endOffsets(partitions, config.operationTimeout());
