@@ -71,7 +71,7 @@ class NetworkFaultTest {
             writer.commitTransaction();
             var batch = awaitBatch(consumer);
             assertEquals(events.size() - 1, batch.records().size());
-            var delay = KAFKA.proxyB.toxics().latency("slow-completion-acks", ToxicDirection.DOWNSTREAM, 3_500);
+            var delay = KAFKA.proxyB.toxics().latency("slow-completion-acks", ToxicDirection.UPSTREAM, 3_500);
             try {
                 var result = consumer.commit(batch.processed()).toCompletableFuture();
                 assertTrue(result.isDone());
