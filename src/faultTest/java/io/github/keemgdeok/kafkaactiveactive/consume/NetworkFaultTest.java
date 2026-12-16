@@ -71,7 +71,7 @@ class NetworkFaultTest {
             writer.commitTransaction();
             var batch = awaitBatch(consumer);
             assertEquals(events.size() - 1, batch.records().size());
-            var delay = KAFKA.proxyB.toxics().latency("slow-completion-acks", ToxicDirection.UPSTREAM, 3_500);
+            var delay = KAFKA.proxyB.toxics().timeout("slow-completion-acks", ToxicDirection.UPSTREAM, 0);
             try {
                 var result = consumer.commit(batch.processed()).toCompletableFuture();
                 assertTrue(result.isDone());
@@ -81,7 +81,9 @@ class NetworkFaultTest {
                 assertTrue(commit.peerConfirmedIds().size() < commit.locallyCompletedIds().size());
                 assertTrue(commit.locallyCompletedIds().containsAll(commit.peerConfirmedIds()));
             } finally {
+                KAFKA.proxyB.disable();
                 delay.remove();
+                KAFKA.proxyB.enable();
             }
         }
         var repair = new CompletionReplicator(settings, KAFKA.aDirect(), KAFKA.bDirect()).runOnce();
