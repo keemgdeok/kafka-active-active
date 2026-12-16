@@ -49,6 +49,7 @@ public final class ReplicationService implements AutoCloseable {
     public record Status(DirectionStatus aToB, DirectionStatus bToA, boolean closed) {}
     enum Stage { BATCH_READ, BEFORE_TARGET_APPEND, AFTER_TARGET_ACK, BEFORE_SOURCE_COMMIT, AFTER_SOURCE_COMMIT }
     record FaultPoint(Stage stage, int sourceSide, int partition, long offset, int batchSize) {}
+    static final int TARGET_PIPELINE_SIZE = 16;
     private static final int MIN_BATCH_BYTES = 1024 * 1024;
     private static final long IDENTITY_PROBE_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private static final System.Logger LOG = System.getLogger(ReplicationService.class.getName());
@@ -222,33 +223,56 @@ public final class ReplicationService implements AutoCloseable {
                 long byteBudget = Math.max(MIN_BATCH_BYTES, config.maxEventBytes() + EventConstraints.RECORD_OVERHEAD_BYTES);
                 boolean targetAckUnavailable = false;
                 ConsumerRecord<byte[], byte[]> lastHandled = null;
-                for (var record : records) {
+                var iterator = records.iterator();
+                while (iterator.hasNext() && !targetAckUnavailable) {
                     if (handled > 0 && budgetClock.getAsLong() >= budgetEnd) { break; }
-                    var identity = EventCodec.identity(record, config.maxEventBytes());
-                    if (EventCodec.kind(record) == EventCodec.Kind.RAW) {
-                        long bytes = (long) record.key().length + record.value().length
-                                + identity.id().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-                                + EventConstraints.RECORD_OVERHEAD_BYTES;
-                        if (handled > 0 && rawBytes + bytes > byteBudget) { break; }
-                        try {
-                            point(Stage.BEFORE_TARGET_APPEND, record);
-                            long appendDeadline = deadline(config.operationTimeout());
-                            var metadata = await(session.targetProducer.send(
-                                    EventCodec.replica(config.topic(), record, config.maxEventBytes())),
-                                    appendDeadline);
-                            if (!metadata.hasOffset() || metadata.partition() != record.partition()) {
-                                throw new IllegalStateException("target did not ACK the expected partition");
+                    var window = new ArrayList<PendingRecord>(TARGET_PIPELINE_SIZE);
+                    int pendingRaws = 0;
+                    boolean hitByteLimit = false;
+                    while (iterator.hasNext() && pendingRaws < TARGET_PIPELINE_SIZE) {
+                        var record = iterator.next();
+                        var identity = EventCodec.identity(record, config.maxEventBytes());
+                        if (EventCodec.kind(record) == EventCodec.Kind.RAW) {
+                            long bytes = (long) record.key().length + record.value().length
+                                    + identity.id().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                                    + EventConstraints.RECORD_OVERHEAD_BYTES;
+                            if ((handled > 0 || pendingRaws > 0) && rawBytes + bytes > byteBudget) {
+                                hitByteLimit = true;
+                                break;
                             }
-                            point(Stage.AFTER_TARGET_ACK, record);
-                            acknowledgements.add(new ReplicationAck(EventCodec.attempt(record), identity.id(), identity.hash(),
-                                    record.partition(), session.sourceId, record.offset(), session.targetId, metadata.offset()));
-                            rawBytes += bytes;
-                        } catch (RetriableException retry) { targetAckUnavailable = true; break; }
+                            try {
+                                point(Stage.BEFORE_TARGET_APPEND, record);
+                                var future = session.targetProducer.send(
+                                        EventCodec.replica(config.topic(), record, config.maxEventBytes()));
+                                window.add(new PendingRecord(record, identity, future));
+                                rawBytes += bytes;
+                                pendingRaws++;
+                            } catch (RetriableException retry) { targetAckUnavailable = true; break; }
+                        } else {
+                            window.add(new PendingRecord(record, identity, null));
+                        }
                     }
-                    progress.put(new TopicPartition(record.topic(), record.partition()),
-                            new OffsetAndMetadata(record.offset() + 1, record.leaderEpoch(), ""));
-                    handled++;
-                    lastHandled = record;
+                    long appendDeadline = deadline(config.operationTimeout());
+                    for (var item : window) {
+                        if (item.future() != null) {
+                            try {
+                                var metadata = await(item.future(), appendDeadline);
+                                if (!metadata.hasOffset() || metadata.partition() != item.record().partition()) {
+                                    throw new IllegalStateException("target did not ACK the expected partition");
+                                }
+                                point(Stage.AFTER_TARGET_ACK, item.record());
+                                acknowledgements.add(new ReplicationAck(EventCodec.attempt(item.record()),
+                                        item.identity().id(), item.identity().hash(),
+                                        item.record().partition(), session.sourceId, item.record().offset(),
+                                        session.targetId, metadata.offset()));
+                            } catch (RetriableException retry) { targetAckUnavailable = true; break; }
+                        }
+                        progress.put(new TopicPartition(item.record().topic(), item.record().partition()),
+                                new OffsetAndMetadata(item.record().offset() + 1, item.record().leaderEpoch(), ""));
+                        handled++;
+                        lastHandled = item.record();
+                    }
+                    if (hitByteLimit) { break; }
                 }
                 if (handled > 0) {
                     for (var partition : records.partitions()) {
@@ -388,6 +412,8 @@ public final class ReplicationService implements AutoCloseable {
             }
         }
     }
+    private record PendingRecord(ConsumerRecord<byte[], byte[]> record, EventCodec.Identity identity,
+                                 Future<RecordMetadata> future) {}
     private static final class GenerationChanged extends RuntimeException {
         private static final long serialVersionUID = 1L;
     }

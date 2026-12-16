@@ -276,6 +276,21 @@ final class CompletionLedger implements AutoCloseable {
         await(producer.send(marker.record(settings.completionTopic())), deadline);
     }
 
+    void appendBatch(List<CompletionMarker> markers, long deadline, java.util.Set<String> confirmedIds) {
+        remaining(deadline);
+        var producer = writer();
+        remaining(deadline);
+        var pending = new java.util.ArrayList<Map.Entry<String, Future<org.apache.kafka.clients.producer.RecordMetadata>>>(markers.size());
+        for (var marker : markers) {
+            remaining(deadline);
+            pending.add(Map.entry(marker.id(), producer.send(marker.record(settings.completionTopic()))));
+        }
+        for (var entry : pending) {
+            await(entry.getValue(), deadline);
+            confirmedIds.add(entry.getKey());
+        }
+    }
+
     private KafkaProducer<byte[], byte[]> writer() {
         if (writer == null) { writer = new KafkaProducer<>(writerProperties(settings, properties)); }
         return writer;
@@ -374,7 +389,7 @@ final class CompletionLedger implements AutoCloseable {
         config.put("value.serializer", ByteArraySerializer.class.getName());
         config.put("acks", "all");
         config.put("enable.idempotence", true);
-        config.put("max.in.flight.requests.per.connection", 1);
+        config.put("max.in.flight.requests.per.connection", 5);
         config.put("retries", Integer.MAX_VALUE);
         config.put("max.block.ms", settings.operationTimeout().toMillis());
         config.put("linger.ms", 0);

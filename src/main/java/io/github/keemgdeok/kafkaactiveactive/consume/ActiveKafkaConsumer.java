@@ -230,10 +230,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 }
                 lastPeerPolicyCheckNanos = System.nanoTime();
             }
-            for (var marker : markers) {
-                peer.append(marker, deadline);
-                mirrored.add(marker.id());
-            }
+            peer.appendBatch(markers, deadline, mirrored);
             long now = System.nanoTime();
             boolean fullPeerPolicy = !openedPeer && now - lastPeerPolicyCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS;
             peer.verifyPeer(peerBoundary, deadline, fullPeerPolicy);
