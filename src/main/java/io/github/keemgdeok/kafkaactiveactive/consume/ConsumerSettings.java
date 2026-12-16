@@ -11,17 +11,30 @@ import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 
 public record ConsumerSettings(String topic, String groupId, Duration operationTimeout,
                                int maxBatchRecords, int maxCompletedEntries, long maxCompletedBytes,
-                               int maxEventBytes) {
+                               int maxEventBytes, Duration replayTimeout) {
+    public static final Duration DEFAULT_REPLAY_TIMEOUT = Duration.ofMinutes(2);
+
+    public ConsumerSettings(String topic, String groupId, Duration operationTimeout,
+                            int maxBatchRecords, int maxCompletedEntries, long maxCompletedBytes,
+                            int maxEventBytes) {
+        this(topic, groupId, operationTimeout, maxBatchRecords, maxCompletedEntries, maxCompletedBytes,
+                maxEventBytes, DEFAULT_REPLAY_TIMEOUT);
+    }
+
     public ConsumerSettings {
         EventConstraints.validate(topic, maxEventBytes);
         Objects.requireNonNull(operationTimeout, "operationTimeout");
+        Objects.requireNonNull(replayTimeout, "replayTimeout");
         if (groupId == null || groupId.isBlank() || groupId.length() > 200
                 || !StandardCharsets.UTF_8.newEncoder().canEncode(groupId)
                 || operationTimeout.compareTo(Duration.ofSeconds(1)) < 0
                 || operationTimeout.compareTo(Duration.ofSeconds(30)) > 0
+                || replayTimeout.toMillis() < 1
+                || replayTimeout.compareTo(Duration.ofMinutes(5)) > 0
                 || maxBatchRecords < 1 || maxBatchRecords > 1_000
                 || maxCompletedEntries < 1 || maxCompletedBytes < 1) {
-            throw new IllegalArgumentException("invalid consumer group, bounds or operation timeout (1..30s)");
+            throw new IllegalArgumentException(
+                    "invalid consumer group, bounds, operation timeout (1..30s), or replay timeout (1ms..5min)");
         }
     }
 

@@ -30,6 +30,7 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 
 final class CompletionLedger implements AutoCloseable {
+    static final int REPLAY_MAX_POLL_RECORDS = 2_000;
     private final ConsumerSettings settings;
     private final Map<String, Object> properties;
     private final Admin admin;
@@ -54,7 +55,7 @@ final class CompletionLedger implements AutoCloseable {
         admin = Admin.create(adminProperties(settings, properties));
         KafkaConsumer<byte[], byte[]> opened = null;
         try {
-            opened = new KafkaConsumer<>(readerProperties(settings, properties));
+            opened = new KafkaConsumer<>(ledgerReaderProperties(settings, properties));
             reader = opened;
             ensureTopic(deadline);
         } catch (RuntimeException failure) {
@@ -143,25 +144,50 @@ final class CompletionLedger implements AutoCloseable {
     }
 
     CompletedIndex replay(Snapshot boundary, java.util.Set<Integer> owned) {
+        return replay(boundary, owned, KafkaAccess.deadline(settings.replayTimeout()));
+    }
+
+    CompletedIndex replay(Snapshot boundary, java.util.Set<Integer> owned, long deadline) {
         var index = new CompletedIndex(settings);
         var assigned = partitions().stream().filter(partition -> owned.contains(partition.partition())).toList();
         reader.assign(assigned);
         assigned.forEach(partition -> reader.seek(partition, boundary.beginning().get(partition)));
-        long deadline = System.nanoTime() + settings.operationTimeout().toNanos();
-        while (assigned.stream().anyMatch(p -> reader.position(p, settings.operationTimeout()) < boundary.end().get(p))) {
-            if (System.nanoTime() - deadline >= 0) { throw new IllegalStateException("completion replay deadline elapsed"); }
-            for (var record : reader.poll(Duration.ofMillis(100))) {
+        while (hasRemaining(assigned, boundary, deadline)) {
+            Duration wait = replayRemaining(deadline, System::nanoTime);
+            if (wait.compareTo(Duration.ofMillis(100)) > 0) { wait = Duration.ofMillis(100); }
+            for (var record : reader.poll(wait)) {
                 if (record.offset() < boundary.end().get(new TopicPartition(record.topic(), record.partition()))) {
                     index.add(CompletionMarker.decode(record, settings.maxEventBytes()));
                 }
             }
         }
-        var current = snapshot();
+        long opDeadline = KafkaAccess.deadline(settings.operationTimeout());
+        long verifyDeadline = (deadline - opDeadline < 0) ? deadline : opDeadline;
+        var current = snapshot(verifyDeadline);
         verify(boundary, current);
         if (assigned.stream().anyMatch(partition -> !boundary.end().get(partition).equals(current.end().get(partition)))) {
             throw new IllegalStateException("completion history changed during replay; retry after writers are fenced/stopped");
         }
         return index;
+    }
+
+    private boolean hasRemaining(List<TopicPartition> assigned, Snapshot boundary, long deadline) {
+        for (var partition : assigned) {
+            Duration left = replayRemaining(deadline, System::nanoTime);
+            Duration opTimeout = left.compareTo(settings.operationTimeout()) < 0 ? left : settings.operationTimeout();
+            if (reader.position(partition, opTimeout) < boundary.end().get(partition)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static Duration replayRemaining(long deadline, LongSupplier clock) {
+        long nanos = deadline - clock.getAsLong();
+        if (nanos <= 0) {
+            throw new IllegalStateException("completion replay deadline elapsed", new TimeoutException());
+        }
+        return Duration.ofNanos(nanos);
     }
 
     void verify(Snapshot boundary) {
@@ -263,6 +289,12 @@ final class CompletionLedger implements AutoCloseable {
                 throw new IllegalStateException("business log boundary or epoch changed after preparation");
             }
         }
+    }
+
+    static Map<String, Object> ledgerReaderProperties(ConsumerSettings settings, Map<String, Object> nativeConfig) {
+        var config = readerProperties(settings, nativeConfig);
+        config.put("max.poll.records", Math.max(settings.maxBatchRecords(), REPLAY_MAX_POLL_RECORDS));
+        return config;
     }
 
     static Map<String, Object> readerProperties(ConsumerSettings settings, Map<String, Object> nativeConfig) {

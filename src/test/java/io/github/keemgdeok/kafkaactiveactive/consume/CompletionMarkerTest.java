@@ -49,4 +49,37 @@ class CompletionMarkerTest {
         assertNotEquals(a.transactionalId(0), a.transactionalId(1));
         assertThrows(IllegalArgumentException.class, () -> a.transactionalId(2));
     }
+
+    @Test void replayTimeoutAndLedgerPollBatchSizeAreDecoupledFromOperationTimeout() {
+        var defaults = ConsumerSettings.defaults("events", "group");
+        assertEquals(ConsumerSettings.DEFAULT_REPLAY_TIMEOUT, defaults.replayTimeout());
+
+        var sevenArg = new ConsumerSettings("events", "group", Duration.ofSeconds(2), 10, 100, 1_000_000, 1_024);
+        assertEquals(ConsumerSettings.DEFAULT_REPLAY_TIMEOUT, sevenArg.replayTimeout());
+
+        var custom = new ConsumerSettings("events", "group", Duration.ofSeconds(1), 10, 100, 1_000_000, 1_024,
+                Duration.ofMinutes(5));
+        assertEquals(Duration.ofMinutes(5), custom.replayTimeout());
+        var tiny = new ConsumerSettings("events", "group", Duration.ofSeconds(5), 10, 100, 1_000_000, 1_024,
+                Duration.ofMillis(1));
+        assertEquals(Duration.ofMillis(1), tiny.replayTimeout());
+
+        assertThrows(NullPointerException.class, () -> new ConsumerSettings("events", "group",
+                Duration.ofSeconds(1), 10, 100, 1_000_000, 1_024, null));
+        assertThrows(IllegalArgumentException.class, () -> new ConsumerSettings("events", "group",
+                Duration.ofSeconds(1), 10, 100, 1_000_000, 1_024, Duration.ZERO));
+        assertThrows(IllegalArgumentException.class, () -> new ConsumerSettings("events", "group",
+                Duration.ofSeconds(1), 10, 100, 1_000_000, 1_024, Duration.ofMinutes(5).plusMillis(1)));
+
+        var nativeProps = java.util.Map.<String, Object>of("bootstrap.servers", "localhost:19092");
+        assertEquals(10, CompletionLedger.readerProperties(custom, nativeProps).get("max.poll.records"));
+        assertEquals(CompletionLedger.REPLAY_MAX_POLL_RECORDS,
+                CompletionLedger.ledgerReaderProperties(custom, nativeProps).get("max.poll.records"));
+
+        assertEquals(Duration.ofNanos(1), CompletionLedger.replayRemaining(100L, () -> 99L));
+        var expired = assertThrows(IllegalStateException.class,
+                () -> CompletionLedger.replayRemaining(100L, () -> 100L));
+        assertTrue(expired.getMessage().contains("completion replay deadline elapsed"));
+        assertTrue(expired.getCause() instanceof java.util.concurrent.TimeoutException);
+    }
 }

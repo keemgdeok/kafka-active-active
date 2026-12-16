@@ -95,7 +95,9 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             config.put("partition.assignment.strategy", RangeAssignor.class.getName());
             config.put("session.timeout.ms", 6_000);
             config.put("heartbeat.interval.ms", 500);
-            config.putIfAbsent("max.poll.interval.ms", 120_000);
+            long defaultPollIntervalMs = Math.max(120_000L,
+                    settings.replayTimeout().toMillis() + settings.operationTimeout().toMillis());
+            config.putIfAbsent("max.poll.interval.ms", (int) defaultPollIntervalMs);
             reader = new KafkaConsumer<>(config);
             input = reader;
             completed = new CompletedIndex(settings);
