@@ -35,7 +35,7 @@ public final class ConsumerCrashChild {
                 }
                 for (var event:expected) { System.out.println("HANDLER " + event.eventId()); }
                 if (point.equals("AFTER_HANDLER")) { CrashProcess.halt(point); }
-                consumer.commit(batch.processed()).toCompletableFuture().join();
+                consumer.commit(batch.processed());
                 throw new AssertionError("commit did not reach requested crash point: " + point);
             }
             throw new AssertionError("child did not receive seeded event");

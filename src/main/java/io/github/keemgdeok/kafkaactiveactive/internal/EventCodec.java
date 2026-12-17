@@ -6,8 +6,12 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 import io.github.keemgdeok.kafkaactiveactive.publish.Event;
@@ -31,10 +35,12 @@ public final class EventCodec {
     }
 
     public static ProducerRecord<byte[], byte[]> encode(String topic, Event event, int partitionCount) {
+        var headers = new ArrayList<Header>();
+        headers.add(new RecordHeader(EVENT_ID_HEADER, event.eventId().getBytes(StandardCharsets.UTF_8)));
+        headers.add(new RecordHeader(FORMAT_HEADER, new byte[] {1}));
+        event.headers().forEach((name, value) -> headers.add(new RecordHeader(name, value)));
         return new ProducerRecord<>(topic, event.partition(partitionCount), null,
-                event.key().getBytes(StandardCharsets.UTF_8), event.payload(), List.of(
-                new RecordHeader(EVENT_ID_HEADER, event.eventId().getBytes(StandardCharsets.UTF_8)),
-                new RecordHeader(FORMAT_HEADER, new byte[] {1})));
+                event.key().getBytes(StandardCharsets.UTF_8), event.payload(), headers);
     }
 
     public static ProducerRecord<byte[], byte[]> raw(String topic, Event event, UUID attempt) {
@@ -42,12 +48,14 @@ public final class EventCodec {
     }
 
     public static ProducerRecord<byte[], byte[]> raw(String topic, Event event, UUID attempt, int partitionCount) {
+        var headers = new ArrayList<Header>();
+        headers.add(new RecordHeader(EVENT_ID_HEADER, event.eventId().getBytes(StandardCharsets.UTF_8)));
+        headers.add(new RecordHeader(FORMAT_HEADER, new byte[] {2}));
+        headers.add(new RecordHeader(KIND_HEADER, new byte[] {0}));
+        headers.add(new RecordHeader(ATTEMPT_HEADER, uuid(attempt)));
+        event.headers().forEach((name, value) -> headers.add(new RecordHeader(name, value)));
         return new ProducerRecord<>(topic, event.partition(partitionCount), null,
-                event.key().getBytes(StandardCharsets.UTF_8), event.payload(), List.of(
-                new RecordHeader(EVENT_ID_HEADER, event.eventId().getBytes(StandardCharsets.UTF_8)),
-                new RecordHeader(FORMAT_HEADER, new byte[] {2}),
-                new RecordHeader(KIND_HEADER, new byte[] {0}),
-                new RecordHeader(ATTEMPT_HEADER, uuid(attempt))));
+                event.key().getBytes(StandardCharsets.UTF_8), event.payload(), headers);
     }
 
     public static ProducerRecord<byte[], byte[]> replica(String topic, ConsumerRecord<byte[], byte[]> record,
@@ -96,7 +104,7 @@ public final class EventCodec {
 
     public static Event event(ConsumerRecord<byte[], byte[]> record, int maxBytes, int partitionCount) {
         Identity identity = identity(record, maxBytes, partitionCount);
-        return new Event(identity.id(), text(record.key()), record.value());
+        return new Event(identity.id(), text(record.key()), record.value(), customHeaders(record));
     }
 
     public static String utf8(byte[] value) { return text(value); }
@@ -109,8 +117,9 @@ public final class EventCodec {
         EventConstraints.validatePartitionCount(partitionCount);
         byte[] id = uniqueHeader(record, EVENT_ID_HEADER);
         kind(record);
+        long headerBytes = customHeaderBytes(record);
         if (record.key() == null || record.value() == null
-                || (long) id.length + record.key().length + record.value().length > maxBytes) {
+                || (long) id.length + record.key().length + record.value().length + headerBytes > maxBytes) {
             throw invalid("unsupported format, null record bytes, or oversized event");
         }
         String eventId = text(id);
@@ -120,6 +129,41 @@ public final class EventCodec {
             throw invalid("invalid event ID, key or partition");
         }
         return new Identity(eventId, hash(key, record.value()));
+    }
+
+    private static long customHeaderBytes(ConsumerRecord<byte[], byte[]> record) {
+        long bytes = 0;
+        for (Header header : record.headers()) {
+            String key = header.key();
+            if (isReservedHeader(key)) { continue; }
+            if (key == null || key.isBlank() || header.value() == null) {
+                throw invalid("invalid custom header");
+            }
+            bytes += (long) key.getBytes(StandardCharsets.UTF_8).length + header.value().length;
+        }
+        return bytes;
+    }
+
+    private static Map<String, byte[]> customHeaders(ConsumerRecord<byte[], byte[]> record) {
+        Map<String, byte[]> custom = null;
+        for (Header header : record.headers()) {
+            String key = header.key();
+            if (isReservedHeader(key)) { continue; }
+            if (key == null || key.isBlank() || header.value() == null) {
+                throw invalid("invalid custom header");
+            }
+            if (custom == null) {
+                custom = new LinkedHashMap<>();
+            }
+            if (custom.putIfAbsent(key, header.value()) != null) {
+                throw invalid("repeated custom header: " + key);
+            }
+        }
+        return custom == null ? Map.of() : custom;
+    }
+
+    private static boolean isReservedHeader(String key) {
+        return key != null && key.toLowerCase(Locale.ROOT).startsWith("kaa.");
     }
 
     public static byte[] hash(String key, byte[] payload) {

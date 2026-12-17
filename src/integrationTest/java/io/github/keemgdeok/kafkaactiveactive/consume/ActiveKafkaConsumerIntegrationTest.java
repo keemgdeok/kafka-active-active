@@ -39,7 +39,7 @@ class ActiveKafkaConsumerIntegrationTest {
         try (var consumer = consumer(settings)) {
             var batch = awaitBatch(consumer);
             assertEquals(1, batch.records().size());
-            var result = consumer.commit(batch.processed()).toCompletableFuture().join();
+            var result = consumer.commit(batch.processed());
             assertEquals(CommitResult.Status.CONFIRMED, result.status());
             assertEquals(Set.of("one"), result.locallyCompletedIds());
             assertEquals(Set.of("one"), result.peerConfirmedIds());
@@ -61,7 +61,7 @@ class ActiveKafkaConsumerIntegrationTest {
         try (var consumer = consumer(settings)) {
             var batch = awaitBatch(consumer);
             assertEquals("unfinished", batch.records().getFirst().event().eventId());
-            assertEquals(CommitResult.Status.CONFIRMED, consumer.commit(batch.processed()).toCompletableFuture().join().status());
+            assertEquals(CommitResult.Status.CONFIRMED, consumer.commit(batch.processed()).status());
         }
     }
 
@@ -73,12 +73,12 @@ class ActiveKafkaConsumerIntegrationTest {
             assertEquals(3, batch.records().size());
             assertThrows(IllegalStateException.class, () -> consumer.poll(Duration.ZERO));
             assertEquals(CommitResult.Status.CONFIRMED,
-                    consumer.commit(batch.processedPrefix(1)).toCompletableFuture().join().status());
+                    consumer.commit(batch.processedPrefix(1)).status());
             assertEquals(1, offset(settings));
             var remaining = awaitBatch(consumer);
             assertEquals(List.of("two", "three"), remaining.records().stream().map(d -> d.event().eventId()).toList());
             assertThrows(IllegalArgumentException.class, () -> consumer.commit(batch.processed()));
-            consumer.commit(remaining.processed()).toCompletableFuture().join();
+            consumer.commit(remaining.processed());
             assertEquals(3, offset(settings));
         }
     }
@@ -98,7 +98,7 @@ class ActiveKafkaConsumerIntegrationTest {
         })) {
             var batch=awaitBatch(consumer); assertEquals(4,batch.records().size());
             assertEquals(2,batch.records().stream().map(Batch.Delivery::partition).distinct().count());
-            var result=consumer.commit(batch.processed()).toCompletableFuture().join();
+            var result=consumer.commit(batch.processed());
             assertEquals(CommitResult.Status.UNKNOWN,result.status());
             completed=events.stream().filter(e -> e.partition()==first.get()).map(Event::eventId).collect(java.util.stream.Collectors.toSet());
             assertEquals(2,completed.size()); assertEquals(completed,result.locallyCompletedIds());
@@ -113,7 +113,7 @@ class ActiveKafkaConsumerIntegrationTest {
             var remaining=awaitBatch(consumer);
             assertEquals(2,remaining.records().size());
             assertTrue(remaining.records().stream().noneMatch(d -> completed.contains(d.event().eventId())));
-            assertEquals(CommitResult.Status.CONFIRMED,consumer.commit(remaining.processed()).toCompletableFuture().join().status());
+            assertEquals(CommitResult.Status.CONFIRMED,consumer.commit(remaining.processed()).status());
             assertEquals(4,consumer.status().completedIds());
         }
         new CompletionReplicator(settings,KAFKA.aProperties(),KAFKA.bProperties()).runOnce();
@@ -130,7 +130,7 @@ class ActiveKafkaConsumerIntegrationTest {
                 throw new IllegalStateException("fault before local commit");
             }
         })) {
-            var result = consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join();
+            var result = consumer.commit(awaitBatch(consumer).processed());
             assertEquals(CommitResult.Status.UNKNOWN, result.status());
             assertThrows(IllegalStateException.class, () -> consumer.poll(Duration.ZERO));
         }
@@ -141,7 +141,7 @@ class ActiveKafkaConsumerIntegrationTest {
                 assertEquals(0, ledger.replay(ledger.snapshot()).size());
             }
             assertEquals("one", batch.records().getFirst().event().eventId());
-            consumer.commit(batch.processed()).toCompletableFuture().join();
+            consumer.commit(batch.processed());
         }
     }
 
@@ -154,7 +154,7 @@ class ActiveKafkaConsumerIntegrationTest {
             }
         })) {
             assertEquals(CommitResult.Status.UNKNOWN,
-                    consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join().status());
+                    consumer.commit(awaitBatch(consumer).processed()).status());
         }
         assertEquals(1, offset(settings));
         var repaired = new CompletionReplicator(settings, KAFKA.aProperties(), KAFKA.bProperties()).runOnce();
@@ -171,13 +171,13 @@ class ActiveKafkaConsumerIntegrationTest {
             try (var ledger = new CompletionLedger(settings, KAFKA.aProperties());
                  var replacement = ledger.transactionProducer(0)) {
                 assertNotNull(replacement);
-                assertEquals(CommitResult.Status.UNKNOWN, old.commit(batch.processed()).toCompletableFuture().join().status());
+                assertEquals(CommitResult.Status.UNKNOWN, old.commit(batch.processed()).status());
             }
         }
         try (var current = consumer(settings)) {
             var batch = awaitBatch(current);
             assertEquals("one", batch.records().getFirst().event().eventId());
-            current.commit(batch.processed()).toCompletableFuture().join();
+            current.commit(batch.processed());
         }
     }
 
@@ -187,7 +187,7 @@ class ActiveKafkaConsumerIntegrationTest {
         KAFKA.b.getDockerClient().pauseContainerCmd(KAFKA.b.getContainerId()).exec();
         try {
             try (var consumer = consumer(settings)) {
-                var result = consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join();
+                var result = consumer.commit(awaitBatch(consumer).processed());
                 assertEquals(CommitResult.Status.LOCAL_ONLY, result.status());
                 assertEquals(Set.of("one"), result.locallyCompletedIds());
             }
@@ -204,7 +204,7 @@ class ActiveKafkaConsumerIntegrationTest {
     @Test void missingCompletionHistoryIsNotSilentlyReplacedWhenNativeOffsetsExist() throws Exception {
         var settings = scenario();
         publish(settings, List.of(event("one", (byte) 1)));
-        try (var consumer = consumer(settings)) { consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join(); }
+        try (var consumer = consumer(settings)) { consumer.commit(awaitBatch(consumer).processed()); }
         try (Admin admin = Admin.create(KAFKA.aProperties())) {
             admin.deleteTopics(List.of(settings.completionTopic())).all().get(10, TimeUnit.SECONDS);
         }
@@ -236,7 +236,7 @@ class ActiveKafkaConsumerIntegrationTest {
     @Test void completedIdWithChangedPayloadFailsBeforeHandlerAndDifferentGroupsRemainIndependent() throws Exception {
         var settings = scenario();
         publish(settings, List.of(event("one", (byte) 1)));
-        try (var consumer = consumer(settings)) { consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join(); }
+        try (var consumer = consumer(settings)) { consumer.commit(awaitBatch(consumer).processed()); }
         var other = new ConsumerSettings(settings.topic(), "other-" + UUID.randomUUID(), settings.operationTimeout(),
                 100, 1_000, 1_000_000, 1_024);
         try (var consumer = new ActiveKafkaConsumer(other, KAFKA.bProperties(), KAFKA.aProperties())) {
@@ -252,7 +252,7 @@ class ActiveKafkaConsumerIntegrationTest {
     @Test void restoredOldOffsetsCannotBeAppliedToARecreatedInputTopic() throws Exception {
         var settings = scenario();
         publish(settings, List.of(event("old", (byte) 1)));
-        try (var consumer = consumer(settings)) { consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join(); }
+        try (var consumer = consumer(settings)) { consumer.commit(awaitBatch(consumer).processed()); }
         OffsetAndMetadata oldOffset;
         try (Admin admin = Admin.create(KAFKA.aProperties())) {
             oldOffset = admin.listConsumerGroupOffsets(settings.groupId()).partitionsToOffsetAndMetadata()
@@ -319,7 +319,7 @@ class ActiveKafkaConsumerIntegrationTest {
             assertEquals(seededMarkers, consumer.status().completedIds());
             assertEquals(1, consumer.status().filteredRecords());
             assertEquals(CommitResult.Status.CONFIRMED,
-                    consumer.commit(batch.processed()).toCompletableFuture().join().status());
+                    consumer.commit(batch.processed()).status());
         }
 
         var reconciled = new CompletionReplicator(baseSettings, KAFKA.aProperties(), KAFKA.bProperties()).runOnce();
@@ -368,7 +368,7 @@ class ActiveKafkaConsumerIntegrationTest {
             var batch = awaitBatch(consumer);
             assertEquals(List.of(fresh.eventId()), batch.records().stream().map(d -> d.event().eventId()).toList());
             assertEquals(CommitResult.Status.CONFIRMED,
-                    consumer.commit(batch.processed()).toCompletableFuture().join().status());
+                    consumer.commit(batch.processed()).status());
         }
 
         try (Admin admin = Admin.create(KAFKA.aProperties())) {
@@ -412,7 +412,7 @@ class ActiveKafkaConsumerIntegrationTest {
                 assertTrue(emptyWithPendingSkip.isEmpty());
             }
             assertEquals(10, consumer.status().filteredRecords());
-            var commit = consumer.commit(emptyWithPendingSkip.processed()).toCompletableFuture().join();
+            var commit = consumer.commit(emptyWithPendingSkip.processed());
             assertEquals(CommitResult.Status.UNKNOWN, commit.status());
             assertTrue(commit.locallyCompletedIds().isEmpty());
             assertThrows(IllegalStateException.class, () -> consumer.poll(Duration.ZERO));
@@ -471,7 +471,7 @@ class ActiveKafkaConsumerIntegrationTest {
             var batch = consumer.poll(Duration.ofSeconds(5));
             assertEquals(0, consumer.skipCommitTransactions(), "P1 skip offset must remain pending for merged commit");
             assertEquals(List.of(freshP0.eventId()), batch.records().stream().map(d -> d.event().eventId()).toList());
-            var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+            var commit = consumer.commit(batch.processed());
             assertEquals(CommitResult.Status.UNKNOWN, commit.status());
             if (firstCommitted.get() == 0) {
                 assertEquals(Set.of(freshP0.eventId()), commit.locallyCompletedIds());
@@ -485,7 +485,7 @@ class ActiveKafkaConsumerIntegrationTest {
                 var remaining = awaitBatch(reopened);
                 assertEquals(List.of(freshP0.eventId()), remaining.records().stream().map(d -> d.event().eventId()).toList());
                 assertEquals(CommitResult.Status.CONFIRMED,
-                        reopened.commit(remaining.processed()).toCompletableFuture().join().status());
+                        reopened.commit(remaining.processed()).status());
             } else {
                 awaitFiltered(reopened, 1);
                 assertEquals(0, reopened.status().deliveredEvents());

@@ -150,7 +150,7 @@ public class Example {
                 for (var delivery : batch.records()) {
                     System.out.println(delivery.event().eventId());
                 }
-                var committed = consumer.commit(batch.processed()).toCompletableFuture().join();
+                var committed = consumer.commit(batch.processed());
                 System.out.println(committed.status());
                 if (committed.status() == CommitResult.Status.UNKNOWN) {
                     throw new IllegalStateException("Close and reopen the consumer to replay completion history");
@@ -188,7 +188,9 @@ docker compose -f infra/compose.yaml down
 
 `UNKNOWN`은 같은 ID·key·payload로 재시도한다. `REJECTED`는 원인을 해결한 뒤 재시도한다.
 
-커밋은 파티션별로 수행한다. `CONFIRMED`는 새로 완료한 ID를 양쪽에서, `LOCAL_ONLY`는 활성 Kafka에서 확인한다. `UNKNOWN`이면 같은 Kafka에서 같은 그룹을 다시 연다. 완료 기록 전에 중단되면 처리가 반복될 수 있다. 장애·복구 중에는 중복 레코드와 동일 key의 순서 변경이 발생할 수 있다. [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java)
+커밋은 파티션별로 동기 수행한다(`ActiveKafkaConsumer.commit(ProcessedBatch)`가 `CommitResult`를 직접 반환). `CONFIRMED`는 새로 완료한 ID를 양쪽에서, `LOCAL_ONLY`는 활성 Kafka에서 확인한다. `UNKNOWN`이면 같은 Kafka에서 같은 그룹을 다시 연다. 완료 기록 전에 중단되면 처리가 반복될 수 있다. 장애·복구 중에는 중복 레코드와 동일 key의 순서 변경이 발생할 수 있다. [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java)
+
+선택적 커스텀 `Event` 헤더(예약 접두사 `kaa.` 제외)는 SHA-256 `(key, payload)` 식별 해시를 변경하지 않고 발행·스트리밍 복제·복구·소비 전 구간에 전달된다. 추가 런타임 의존성 없이 [SdkMetricsListener](src/main/java/io/github/keemgdeok/kafkaactiveactive/metrics/SdkMetricsListener.java)를 전달해 발행 결과·지연, 복제 배치·실패, 복구 결과, 완료 이력 리플레이 시간, 컨슈머 커밋 지표를 수집할 수 있다.
 
 ## 복구와 소비 전환
 

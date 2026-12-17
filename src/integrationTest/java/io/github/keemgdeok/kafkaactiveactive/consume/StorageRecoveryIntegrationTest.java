@@ -67,7 +67,7 @@ class StorageRecoveryIntegrationTest {
                 while (old.status().completedIds() < events.size() && System.nanoTime() < deadline) {
                     var batch = old.poll(Duration.ofMillis(100));
                     for (var record : batch.records()) { assertTrue(events.contains(record.event())); }
-                    if (!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED, old.commit(batch.processed()).toCompletableFuture().join().status()); }
+                    if (!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED, old.commit(batch.processed()).status()); }
                 }
                 assertEquals(events.size(), old.status().completedIds());
             }
@@ -126,7 +126,7 @@ class StorageRecoveryIntegrationTest {
                 }
                 var batch = awaitBatch(target);
                 assertEquals(List.of(fresh), batch.records().stream().map(Batch.Delivery::event).toList());
-                assertEquals(CommitResult.Status.CONFIRMED, target.commit(batch.processed()).toCompletableFuture().join().status());
+                assertEquals(CommitResult.Status.CONFIRMED, target.commit(batch.processed()).status());
             }
             var expected = new ArrayList<>(events); expected.add(fresh);
             for (var properties : List.of(restoredAddress, pair.bProperties())) {

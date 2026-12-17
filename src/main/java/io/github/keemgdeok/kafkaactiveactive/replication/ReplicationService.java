@@ -31,6 +31,8 @@ import org.apache.kafka.common.errors.WakeupException;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
+import io.github.keemgdeok.kafkaactiveactive.internal.MetricsDispatch;
+import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
 
 /**
  * Bidirectional streaming replicator for v2 RAW records between two independent Kafka deployments.
@@ -56,23 +58,33 @@ public final class ReplicationService implements AutoCloseable {
     private final ReplicationConfig config;
     private final Consumer<FaultPoint> hook;
     private final LongSupplier budgetClock;
+    private final SdkMetricsListener metrics;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Direction aToB;
     private final Direction bToA;
     private boolean started;
 
     public ReplicationService(ReplicationConfig config, Map<String, Object> a, Map<String, Object> b) {
-        this(config, a, b, ignored -> {});
+        this(config, a, b, SdkMetricsListener.NOOP);
+    }
+    public ReplicationService(ReplicationConfig config, Map<String, Object> a, Map<String, Object> b,
+                              SdkMetricsListener metrics) {
+        this(config, a, b, ignored -> {}, System::nanoTime, metrics);
     }
     ReplicationService(ReplicationConfig config, Map<String, Object> a, Map<String, Object> b,
                        Consumer<FaultPoint> hook) {
-        this(config, a, b, hook, System::nanoTime);
+        this(config, a, b, hook, System::nanoTime, SdkMetricsListener.NOOP);
     }
     ReplicationService(ReplicationConfig config, Map<String, Object> a, Map<String, Object> b,
                        Consumer<FaultPoint> hook, LongSupplier budgetClock) {
+        this(config, a, b, hook, budgetClock, SdkMetricsListener.NOOP);
+    }
+    ReplicationService(ReplicationConfig config, Map<String, Object> a, Map<String, Object> b,
+                       Consumer<FaultPoint> hook, LongSupplier budgetClock, SdkMetricsListener metrics) {
         this.budgetClock = java.util.Objects.requireNonNull(budgetClock, "budgetClock");
         this.config = java.util.Objects.requireNonNull(config, "config");
         this.hook = java.util.Objects.requireNonNull(hook, "hook");
+        this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
         KafkaAccess.requireIndependentBootstraps(a, b);
         for (var map : List.of(a, b)) {
             KafkaAccess.writer(map, config.operationTimeout(), config.maxEventBytes());
@@ -176,8 +188,11 @@ public final class ReplicationService implements AutoCloseable {
                         }
                         boolean fatal = !retryable;
                         var previous = status.get();
+                        String failureMessage = cause.getClass().getSimpleName() + ": " + cause.getMessage();
                         publish(fatal ? State.FAILED : State.RETRYING, previous.source(), previous.target(),
-                                previous.committedOffsets(), cause.getClass().getSimpleName() + ": " + cause.getMessage());
+                                previous.committedOffsets(), failureMessage);
+                        MetricsDispatch.emit(() -> metrics.onReplicationFailure(
+                                config.topic(), directionName(), failureMessage, fatal));
                         if (fatal) { LOG.log(System.Logger.Level.ERROR, "replication direction failed", failure); return; }
                         try { Thread.sleep(250); }
                         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
@@ -216,6 +231,7 @@ public final class ReplicationService implements AutoCloseable {
                     nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS;
                 }
                 var first = records.iterator().next();
+                long batchStartedAt = System.nanoTime();
                 hook.accept(new FaultPoint(Stage.BATCH_READ, side, first.partition(), first.offset(), records.count()));
                 var acknowledgements = new ArrayList<ReplicationAck>();
                 var progress = new HashMap<TopicPartition, OffsetAndMetadata>();
@@ -293,6 +309,12 @@ public final class ReplicationService implements AutoCloseable {
                     requireSameLogIdentities(source, target, session, end, fullProbe);
                     if (fullProbe) { nextProbe = System.nanoTime() + IDENTITY_PROBE_INTERVAL_NANOS; }
                     commitSourceProgress(session, acknowledgements, progress, lastHandled, end);
+                    if (!acknowledgements.isEmpty()) {
+                        Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - batchStartedAt));
+                        int replicated = acknowledgements.size();
+                        MetricsDispatch.emit(() -> metrics.onReplicationBatch(
+                                config.topic(), directionName(), replicated, elapsed));
+                    }
                 }
                 if (handled < records.count()) {
                     progress.forEach(rewindOffsets::put);
@@ -301,6 +323,8 @@ public final class ReplicationService implements AutoCloseable {
                     if (targetAckUnavailable) {
                         publish(State.RETRYING, session.sourceId, session.targetId,
                                 status.get().committedOffsets(), "target ACK unavailable");
+                        MetricsDispatch.emit(() -> metrics.onReplicationFailure(
+                                config.topic(), directionName(), "target ACK unavailable", false));
                     }
                     session.consumer.poll(targetAckUnavailable ? Duration.ofMillis(250) : Duration.ZERO).forEach(r -> {
                         var tp = new TopicPartition(r.topic(), r.partition());
@@ -347,6 +371,10 @@ public final class ReplicationService implements AutoCloseable {
                 throw new GenerationChanged();
             }
         }
+        private String directionName() {
+            return side == 0 ? "A_TO_B" : "B_TO_A";
+        }
+
         private void point(Stage stage, ConsumerRecord<byte[], byte[]> record) {
             hook.accept(new FaultPoint(stage, side, record.partition(), record.offset(), 1));
         }

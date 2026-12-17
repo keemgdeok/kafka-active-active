@@ -134,7 +134,7 @@ class GroupTransitionIntegrationTest {
                 var batch = target.poll(Duration.ofMillis(100));
                 delivered += batch.records().size();
                 if (!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED,
-                        target.commit(batch.processed()).toCompletableFuture().join().status()); }
+                        target.commit(batch.processed()).status()); }
             }
             assertEquals(2, delivered);
         }
@@ -181,7 +181,7 @@ class GroupTransitionIntegrationTest {
             while (!committed && System.nanoTime() < deadline) {
                 var batch = source.poll(Duration.ofMillis(100));
                 if (!batch.isEmpty()) {
-                    assertEquals(CommitResult.Status.CONFIRMED, source.commit(batch.processed()).toCompletableFuture().join().status());
+                    assertEquals(CommitResult.Status.CONFIRMED, source.commit(batch.processed()).status());
                     committed = true;
                 }
             }
@@ -231,7 +231,7 @@ class GroupTransitionIntegrationTest {
                         var batch = target.poll(Duration.ofMillis(100));
                         if (!batch.isEmpty()) {
                             assertEquals("pending-0", batch.records().getFirst().event().eventId());
-                            assertEquals(CommitResult.Status.CONFIRMED, target.commit(batch.processed()).toCompletableFuture().join().status());
+                            assertEquals(CommitResult.Status.CONFIRMED, target.commit(batch.processed()).status());
                             delivered = true;
                         }
                     }

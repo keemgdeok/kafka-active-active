@@ -43,7 +43,7 @@ public final class ManagedConsumer implements AutoCloseable {
                     delivered.countDown();
                     release.await();
                     if (!running.get()) { break; }
-                    var result = consumer.commit(batch.processed()).toCompletableFuture().join();
+                    var result = consumer.commit(batch.processed());
                     lastCommit.set(result);
                     committed.addAll(result.locallyCompletedIds());
                     if (result.status() == CommitResult.Status.UNKNOWN) { break; }

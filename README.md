@@ -150,7 +150,7 @@ public class Example {
                 for (var delivery : batch.records()) {
                     System.out.println(delivery.event().eventId());
                 }
-                var committed = consumer.commit(batch.processed()).toCompletableFuture().join();
+                var committed = consumer.commit(batch.processed());
                 System.out.println(committed.status());
                 if (committed.status() == CommitResult.Status.UNKNOWN) {
                     throw new IllegalStateException("Close and reopen the consumer to replay completion history");
@@ -188,7 +188,9 @@ docker compose -f infra/compose.yaml down
 
 Retry `UNKNOWN` with the same ID, key, and payload. Resolve the cause of `REJECTED` before retrying.
 
-Consumer commits are per partition. `CONFIRMED` verifies newly completed IDs on both sides. `LOCAL_ONLY` verifies them on the active Kafka. On `UNKNOWN`, reopen the same group on the same Kafka. Processing can repeat before completion is recorded. Faults and recovery can cause duplicates and change order within a key. [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java)
+Consumer commits are synchronous and per partition (`ActiveKafkaConsumer.commit(ProcessedBatch)` returns `CommitResult` directly). `CONFIRMED` verifies newly completed IDs on both sides. `LOCAL_ONLY` verifies them on the active Kafka. On `UNKNOWN`, reopen the same group on the same Kafka. Processing can repeat before completion is recorded. Faults and recovery can cause duplicates and change order within a key. [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java)
+
+Optional custom `Event` headers (excluding the reserved `kaa.` prefix) propagate across publish, streaming replication, repair, and consumption without changing the SHA-256 `(key, payload)` identity hash. Pass an [SdkMetricsListener](src/main/java/io/github/keemgdeok/kafkaactiveactive/metrics/SdkMetricsListener.java) to observe publish outcomes/latency, replication batches/failures, repair runs, completion replay duration, and consumer commits with zero extra runtime dependencies.
 
 ## Recovery and consumer switching
 

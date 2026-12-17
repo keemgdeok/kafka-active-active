@@ -27,6 +27,8 @@ import java.util.function.LongSupplier;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
+import io.github.keemgdeok.kafkaactiveactive.internal.MetricsDispatch;
+import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
 import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationAck;
 import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationConfig;
 
@@ -57,6 +59,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
     private final Set<Request> active = ConcurrentHashMap.newKeySet();
     private final Semaphore permits;
     private final LongSupplier clock;
+    private final SdkMetricsListener metrics;
     private final Map<UUID, Request> requestsByAttemptId = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicReferenceArray<AcknowledgementReader.Generation> generations =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(2);
@@ -102,7 +105,13 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
 
     public static RoutedKafkaPublisher open(PublishConfig config, Map<String, Object> clusterA,
                                           Map<String, Object> clusterB) {
+        return open(config, clusterA, clusterB, SdkMetricsListener.NOOP);
+    }
+
+    public static RoutedKafkaPublisher open(PublishConfig config, Map<String, Object> clusterA,
+                                          Map<String, Object> clusterB, SdkMetricsListener metrics) {
         Objects.requireNonNull(config, "config");
+        Objects.requireNonNull(metrics, "metrics");
         KafkaAccess.requireIndependentBootstraps(clusterA, clusterB);
         var sourceA = Map.copyOf(clusterA);
         var sourceB = Map.copyOf(clusterB);
@@ -113,7 +122,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         RoutedKafkaPublisher publisher = null;
         try {
             producerB = new KafkaProducer<>(b);
-            publisher = new RoutedKafkaPublisher(config, producerA, producerB, System::nanoTime);
+            publisher = new RoutedKafkaPublisher(config, producerA, producerB, System::nanoTime, metrics);
             var replication = readerConfig(config);
             publisher.readers = List.of(new AcknowledgementReader(publisher, 0, sourceA, sourceB, replication),
                     new AcknowledgementReader(publisher, 1, sourceB, sourceA, replication));
@@ -149,8 +158,14 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
 
     RoutedKafkaPublisher(PublishConfig config, Producer<byte[], byte[]> a,
                        Producer<byte[], byte[]> b, LongSupplier clock) {
+        this(config, a, b, clock, SdkMetricsListener.NOOP);
+    }
+
+    RoutedKafkaPublisher(PublishConfig config, Producer<byte[], byte[]> a,
+                       Producer<byte[], byte[]> b, LongSupplier clock, SdkMetricsListener metrics) {
         this.config = Objects.requireNonNull(config, "config");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         producers = List.of(a, b);
         permits = new Semaphore(config.maxPending());
         dispatchers = List.of(dispatcher("a"), dispatcher("b"));
@@ -187,8 +202,10 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
     }
 
     private CompletionStage<PublishResult> rejected(Event event, String reason) {
-        return CompletableFuture.completedStage(new PublishResult(event.eventId(), defaultPartition(event), REJECTED,
-                PublishResult.BrokerResult.unconfirmed(), PublishResult.BrokerResult.unconfirmed(), reason));
+        var result = new PublishResult(event.eventId(), defaultPartition(event), REJECTED,
+                PublishResult.BrokerResult.unconfirmed(), PublishResult.BrokerResult.unconfirmed(), reason);
+        MetricsDispatch.emit(() -> metrics.onPublishCompleted(config.topic(), result, Duration.ZERO));
+        return CompletableFuture.completedStage(result);
     }
 
     private int defaultPartition(Event event) {
@@ -297,6 +314,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         private final int preferredSide;
         private int partitionCount;
         private int partition = -1;
+        private final long admittedAt;
         private final long deadline;
         private final long fallbackAt;
         private final CompletableFuture<PublishResult> response = new CompletableFuture<>();
@@ -309,7 +327,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         private Request(Event event) {
             this.event = event;
             preferredSide = EventConstraints.preferredSide(event.partition());
-            long admittedAt = clock.getAsLong();
+            admittedAt = clock.getAsLong();
             deadline = admittedAt + config.timeout().toNanos();
             fallbackAt = admittedAt + config.preferredAckTimeout().toNanos();
         }
@@ -441,8 +459,12 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
                 attempt.earlyReceipt = null;
             }
             releaseIfSettled();
+            Duration latency = Duration.ofNanos(Math.max(0L, clock.getAsLong() - admittedAt));
             var callerResponse = response;
-            Thread.startVirtualThread(() -> callerResponse.complete(result));
+            Thread.startVirtualThread(() -> {
+                MetricsDispatch.emit(() -> metrics.onPublishCompleted(config.topic(), result, latency));
+                callerResponse.complete(result);
+            });
         }
         private void releaseIfSettled() {
             if (responseFrozen && attempts[0].settled() && attempts[1].settled()) { release(); }

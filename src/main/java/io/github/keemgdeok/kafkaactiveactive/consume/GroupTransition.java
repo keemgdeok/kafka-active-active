@@ -5,6 +5,7 @@ import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
+import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairReport;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairService;
@@ -23,9 +24,16 @@ public final class GroupTransition {
     private final Map<String, Object> sourceProperties;
     private final Map<String, Object> targetProperties;
     private final BooleanSupplier sourceProcessesStopped;
+    private final SdkMetricsListener metrics;
 
     public GroupTransition(ConsumerSettings settings, Map<String, Object> sourceProperties,
                            Map<String, Object> targetProperties, BooleanSupplier sourceProcessesStopped) {
+        this(settings, sourceProperties, targetProperties, sourceProcessesStopped, SdkMetricsListener.NOOP);
+    }
+
+    public GroupTransition(ConsumerSettings settings, Map<String, Object> sourceProperties,
+                           Map<String, Object> targetProperties, BooleanSupplier sourceProcessesStopped,
+                           SdkMetricsListener metrics) {
         this.settings = Objects.requireNonNull(settings, "settings");
         KafkaAccess.requireIndependentBootstraps(sourceProperties, targetProperties);
         KafkaAccess.writer(sourceProperties, settings.operationTimeout(), settings.maxEventBytes());
@@ -33,6 +41,7 @@ public final class GroupTransition {
         this.sourceProperties = Map.copyOf(sourceProperties);
         this.targetProperties = Map.copyOf(targetProperties);
         this.sourceProcessesStopped = Objects.requireNonNull(sourceProcessesStopped, "sourceProcessesStopped");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
     }
 
     public Prepared prepare() {
@@ -45,7 +54,7 @@ public final class GroupTransition {
         var defaults = RepairConfig.defaults(settings.topic());
         var repairSettings = new RepairConfig(defaults.topic(), defaults.runTimeout(), defaults.interval(),
                 defaults.maxIndexEntries(), defaults.maxIndexBytes(), settings.maxEventBytes());
-        try (var repair = new RepairService(repairSettings, sourceProperties, targetProperties)) {
+        try (var repair = new RepairService(repairSettings, sourceProperties, targetProperties, metrics)) {
             data = repair.runOnce();
         }
         var completions = new CompletionReplicator(settings, sourceProperties, targetProperties).runOnce();
@@ -113,7 +122,7 @@ public final class GroupTransition {
                 target.resetInputOffsets(targetBoundary);
             }
             requireProcessStop();
-            return new ActiveKafkaConsumer(settings, targetProperties, sourceProperties);
+            return new ActiveKafkaConsumer(settings, targetProperties, sourceProperties, metrics);
         }
     }
 }
