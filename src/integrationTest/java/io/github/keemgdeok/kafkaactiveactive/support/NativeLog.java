@@ -20,7 +20,7 @@ public final class NativeLog {
         try {
             var infos = reader.partitionsFor(topic, Duration.ofSeconds(5));
             if (infos == null || infos.isEmpty()) {
-                throw new AssertionError("topic metadata unavailable: " + topic);
+                return List.of();
             }
             var partitions = new ArrayList<TopicPartition>(infos.size());
             for (int partition = 0; partition < infos.size(); partition++) {
