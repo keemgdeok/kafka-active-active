@@ -17,6 +17,8 @@ import java.util.function.LongSupplier;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
+import io.github.keemgdeok.kafkaactiveactive.internal.MetricsDispatch;
+import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
 /**
@@ -36,6 +38,7 @@ public final class RepairService implements AutoCloseable {
     private final Function<RepairLog.Deadline, RepairLog> openA;
     private final Function<RepairLog.Deadline, RepairLog> openB;
     private final LongSupplier clock;
+    private final SdkMetricsListener metrics;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ReentrantLock runLock = new ReentrantLock();
     private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1,
@@ -44,8 +47,13 @@ public final class RepairService implements AutoCloseable {
     private boolean started;
 
     public RepairService(RepairConfig config, Map<String, Object> clusterA, Map<String, Object> clusterB) {
+        this(config, clusterA, clusterB, SdkMetricsListener.NOOP);
+    }
+
+    public RepairService(RepairConfig config, Map<String, Object> clusterA, Map<String, Object> clusterB,
+                         SdkMetricsListener metrics) {
         this(config, validatedFactory(config, clusterA, clusterB, true),
-                validatedFactory(config, clusterA, clusterB, false), System::nanoTime);
+                validatedFactory(config, clusterA, clusterB, false), System::nanoTime, metrics);
     }
 
     private static Function<RepairLog.Deadline, RepairLog> validatedFactory(
@@ -63,10 +71,16 @@ public final class RepairService implements AutoCloseable {
 
     RepairService(RepairConfig config, Function<RepairLog.Deadline, RepairLog> openA,
                   Function<RepairLog.Deadline, RepairLog> openB, LongSupplier clock) {
+        this(config, openA, openB, clock, SdkMetricsListener.NOOP);
+    }
+
+    RepairService(RepairConfig config, Function<RepairLog.Deadline, RepairLog> openA,
+                  Function<RepairLog.Deadline, RepairLog> openB, LongSupplier clock, SdkMetricsListener metrics) {
         this.config = Objects.requireNonNull(config, "config");
         this.openA = Objects.requireNonNull(openA, "openA");
         this.openB = Objects.requireNonNull(openB, "openB");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         scheduler.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
     }
 
@@ -94,6 +108,7 @@ public final class RepairService implements AutoCloseable {
         }
         String runId = UUID.randomUUID().toString();
         Instant startedAt = Instant.now();
+        long startedNanos = clock.getAsLong();
         long[] copied = new long[2];
         status.updateAndGet(previous -> new Status(true, previous.lastCompleted(), previous.lastFailure()));
         try {
@@ -146,6 +161,8 @@ public final class RepairService implements AutoCloseable {
             }
             status.set(new Status(false, report, null));
             LOG.log(System.Logger.Level.INFO, "repair completed: {0}", report);
+            Duration elapsed = Duration.ofNanos(Math.max(0L, clock.getAsLong() - startedNanos));
+            MetricsDispatch.emit(() -> metrics.onRepairCompleted(config.topic(), report, elapsed));
             return report;
         } catch (RuntimeException failure) {
             RepairException classified = failure instanceof RepairException repair ? repair : new RepairException(
@@ -154,6 +171,9 @@ public final class RepairService implements AutoCloseable {
                     new Failure(runId, classified.reason(), classified.getMessage(), Instant.now(), copied[0], copied[1])));
             LOG.log(System.Logger.Level.WARNING, "repair {0} failed: {1}; ACKed copies to A={2}, B={3}",
                     runId, classified.reason(), copied[0], copied[1]);
+            Duration elapsed = Duration.ofNanos(Math.max(0L, clock.getAsLong() - startedNanos));
+            MetricsDispatch.emit(() -> metrics.onRepairFailed(
+                    config.topic(), classified.reason(), classified.getMessage(), elapsed));
             throw classified;
         } finally {
             runLock.unlock();

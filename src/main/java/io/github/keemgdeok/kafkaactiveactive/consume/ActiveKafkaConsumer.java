@@ -7,13 +7,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongSupplier;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
+import io.github.keemgdeok.kafkaactiveactive.internal.MetricsDispatch;
+import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
 
 import org.apache.kafka.clients.consumer.CloseOptions;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
@@ -30,7 +31,7 @@ import org.apache.kafka.common.TopicPartition;
  * <p>Thread confinement: create, {@link #poll(Duration)}, {@link #commit(ProcessedBatch)},
  * {@link #status()}, and {@link #close()} must all be called from the same owning thread.
  * {@link #commit(ProcessedBatch)} performs its Kafka I/O synchronously on that thread and returns
- * an already-completed {@link CompletionStage}.
+ * the final {@link CommitResult} directly.
  *
  * <p>Failure contract: if {@link #commit(ProcessedBatch)} returns {@link CommitResult.Status#UNKNOWN}
  * or {@link #poll(Duration)} throws a runtime exception, this instance enters a terminal state; close
@@ -49,6 +50,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private final String inputTopicId;
     private final java.util.function.BiConsumer<Integer, CommitPoint> commitHook;
     private final LongSupplier peerRetryClock;
+    private final SdkMetricsListener metrics;
     private CompletionLedger peer;
     private CompletionLedger.Snapshot peerBoundary;
     private Long retryPeerAfterNanos;
@@ -70,22 +72,36 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
 
     public ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
                                Map<String, Object> peerProperties) {
-        this(settings, activeProperties, peerProperties, (partition, point) -> {});
+        this(settings, activeProperties, peerProperties, SdkMetricsListener.NOOP);
+    }
+
+    public ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
+                               Map<String, Object> peerProperties, SdkMetricsListener metrics) {
+        this(settings, activeProperties, peerProperties, (partition, point) -> {}, System::nanoTime, metrics);
     }
 
     ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
                         Map<String, Object> peerProperties,
                         java.util.function.BiConsumer<Integer, CommitPoint> commitHook) {
-        this(settings, activeProperties, peerProperties, commitHook, System::nanoTime);
+        this(settings, activeProperties, peerProperties, commitHook, System::nanoTime, SdkMetricsListener.NOOP);
     }
 
     ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
                         Map<String, Object> peerProperties,
                         java.util.function.BiConsumer<Integer, CommitPoint> commitHook,
                         LongSupplier peerRetryClock) {
-        this.settings = settings;
-        this.commitHook = commitHook;
-        this.peerRetryClock = peerRetryClock;
+        this(settings, activeProperties, peerProperties, commitHook, peerRetryClock, SdkMetricsListener.NOOP);
+    }
+
+    ActiveKafkaConsumer(ConsumerSettings settings, Map<String, Object> activeProperties,
+                        Map<String, Object> peerProperties,
+                        java.util.function.BiConsumer<Integer, CommitPoint> commitHook,
+                        LongSupplier peerRetryClock,
+                        SdkMetricsListener metrics) {
+        this.settings = Objects.requireNonNull(settings, "settings");
+        this.commitHook = Objects.requireNonNull(commitHook, "commitHook");
+        this.peerRetryClock = Objects.requireNonNull(peerRetryClock, "peerRetryClock");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
         KafkaAccess.requireIndependentBootstraps(activeProperties, peerProperties);
         KafkaAccess.writer(peerProperties, settings.operationTimeout(), settings.maxEventBytes());
         this.peerProperties = Map.copyOf(peerProperties);
@@ -164,18 +180,24 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         }
     }
 
-    public CompletionStage<CommitResult> commit(ProcessedBatch batch) {
+    public CommitResult commit(ProcessedBatch batch) {
         requireUsable();
+        long startedAt = System.nanoTime();
         if (outstanding == null) {
             if (empty.owns(batch) && batch.count() == 0) {
+                CommitResult result;
                 if (!pendingSkipOffsets.isEmpty()) {
                     try {
                         flushPendingSkipOffsets();
+                        result = new CommitResult(CommitResult.Status.CONFIRMED, Set.of(), Set.of());
                     } catch (RuntimeException failure) {
-                        return CompletableFuture.completedStage(new CommitResult(CommitResult.Status.UNKNOWN, Set.of(), Set.of()));
+                        result = new CommitResult(CommitResult.Status.UNKNOWN, Set.of(), Set.of());
                     }
+                } else {
+                    result = new CommitResult(CommitResult.Status.CONFIRMED, Set.of(), Set.of());
                 }
-                return CompletableFuture.completedStage(new CommitResult(CommitResult.Status.CONFIRMED, Set.of(), Set.of()));
+                emitCommitMetric(result, startedAt);
+                return result;
             }
             throw new IllegalArgumentException("no matching outstanding batch");
         }
@@ -195,9 +217,18 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             closeTransactions();
             LOG.log(System.Logger.Level.WARNING, "completion commit UNKNOWN for group {0}; confirmed IDs={1}; failure={2}",
                     settings.groupId(), local.size(), failure.toString());
-            return CompletableFuture.completedStage(new CommitResult(CommitResult.Status.UNKNOWN, local, Set.of()));
+            var result = new CommitResult(CommitResult.Status.UNKNOWN, local, Set.of());
+            emitCommitMetric(result, startedAt);
+            return result;
         }
-        return CompletableFuture.completedStage(mirrorCompletions(local, committedMarkers));
+        var result = mirrorCompletions(local, committedMarkers);
+        emitCommitMetric(result, startedAt);
+        return result;
+    }
+
+    private void emitCommitMetric(CommitResult result, long startedAt) {
+        Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startedAt));
+        MetricsDispatch.emit(() -> metrics.onConsumerCommit(settings.topic(), settings.groupId(), result, elapsed));
     }
 
     private void flushPendingSkipOffsets() {
@@ -382,9 +413,14 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 transactions.computeIfAbsent(partition.partition(), ledger::transactionProducer);
             }
             if (pendingSkipOffsets.isEmpty()) { pendingSkipRecords = 0; }
+            long replayStartedAt = System.nanoTime();
             ledgerBoundary = ledger.snapshot();
             completed = ledger.replay(ledgerBoundary, partitions.stream().map(TopicPartition::partition)
                     .collect(java.util.stream.Collectors.toSet()));
+            Duration replayDuration = Duration.ofNanos(Math.max(0L, System.nanoTime() - replayStartedAt));
+            int replayedIds = completed.size();
+            MetricsDispatch.emit(() -> metrics.onCompletionReplay(
+                    settings.topic(), settings.groupId(), replayedIds, replayDuration));
             LOG.log(System.Logger.Level.INFO, "completion replay group={0}, partitions={1}, IDs={2}, ledger={3}",
                     settings.groupId(), partitions.toString(), completed.size(), ledgerBoundary.topicId());
             var offsets = input.committed(Set.copyOf(partitions), settings.operationTimeout());

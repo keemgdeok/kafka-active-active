@@ -284,9 +284,19 @@ class RepairIntegrationTest {
 
     private static void create(KafkaContainer broker, String topic) throws Exception {
         try (Admin admin = Admin.create(properties(broker))) {
-            admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1).configs(Map.of(
-                    "retention.ms", "-1", "retention.bytes", "-1", "cleanup.policy", "delete"))))
-                    .all().get(15, TimeUnit.SECONDS);
+            var created = admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1).configs(Map.of(
+                    "retention.ms", "-1", "retention.bytes", "-1", "cleanup.policy", "delete"))));
+            created.all().get(15, TimeUnit.SECONDS);
+            var topicId = created.topicId(topic).get(15, TimeUnit.SECONDS);
+            await(() -> {
+                try {
+                    var desc = admin.describeTopics(List.of(topic)).allTopicNames().get(5, TimeUnit.SECONDS).get(topic);
+                    return topicId.equals(desc.topicId())
+                            && desc.partitions().stream().allMatch(p -> p.leader() != null && p.leader().id() >= 0);
+                } catch (Exception waiting) {
+                    return false;
+                }
+            }, Duration.ofSeconds(15));
         }
     }
 

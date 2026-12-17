@@ -52,4 +52,34 @@ class EventTest {
         assertThrows(IllegalArgumentException.class, () -> new PublishConfig(
                 "events", Duration.ofSeconds(1), 0, 1, Duration.ofSeconds(1)));
     }
+
+    @Test
+    void customHeadersAreDefensivelyCopiedAndRejectReservedKaaPrefix() {
+        byte[] traceValue = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var inputHeaders = new java.util.HashMap<String, byte[]>();
+        inputHeaders.put("traceparent", traceValue);
+        Event event = new Event("evt-h1", "kafka", new byte[] {1, 2}, inputHeaders);
+
+        // Mutating caller map or byte arrays must not affect Event.
+        traceValue[0] = '9';
+        inputHeaders.put("extra", new byte[] {3});
+        event.headers().get("traceparent")[1] = '9';
+        assertThrows(UnsupportedOperationException.class, () -> event.headers().put("mut", new byte[] {1}));
+
+        Event expected = new Event("evt-h1", "kafka", new byte[] {1, 2},
+                java.util.Map.of("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertEquals(expected, event);
+        assertEquals(expected.hashCode(), event.hashCode());
+
+        // Reserved kaa.* prefix (case-insensitive) and invalid names/values are rejected.
+        for (String forbidden : java.util.List.of("kaa.event.id", "kaa.custom", "KAA.format", "Kaa.Trace", "", "  ")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new Event("evt", "kafka", new byte[] {1}, java.util.Map.of(forbidden, new byte[] {1})));
+        }
+        assertThrows(NullPointerException.class, () -> new Event("evt", "kafka", new byte[] {1}, null));
+        var nullValue = new java.util.HashMap<String, byte[]>();
+        nullValue.put("x-null", null);
+        assertThrows(NullPointerException.class, () -> new Event("evt", "kafka", new byte[] {1}, nullValue));
+    }
 }

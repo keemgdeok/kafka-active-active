@@ -71,7 +71,7 @@ class ConsumerCrashTest {
                 while (System.nanoTime() < deadline) {
                     var batch = target.poll(Duration.ofMillis(100));
                     for (var delivery : batch.records()) { assertEquals(events.getFirst(), delivery.event()); calls++; }
-                    if (!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED, target.commit(batch.processed()).toCompletableFuture().join().status()); }
+                    if (!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED, target.commit(batch.processed()).status()); }
                     if (target.status().completedIds() == 1 && (calls > 0 || target.status().filteredRecords() > 0)) { break; }
                 }
                 assertEquals(1, target.status().completedIds());
@@ -127,7 +127,7 @@ class ConsumerCrashTest {
                         assertTrue(events.contains(delivery.event())); assertTrue(!completed.contains(delivery.event().eventId()));
                         assertTrue(calls.add(delivery.event().eventId()),"unfinished event delivered twice after completion");
                     }
-                    if(!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED,target.commit(batch.processed()).toCompletableFuture().join().status()); }
+                    if(!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED,target.commit(batch.processed()).status()); }
                     if(target.status().completedIds()==4 && (calls.size()>0 || target.status().filteredRecords()>=4)) { break; }
                 }
                 assertEquals(4,target.status().completedIds());

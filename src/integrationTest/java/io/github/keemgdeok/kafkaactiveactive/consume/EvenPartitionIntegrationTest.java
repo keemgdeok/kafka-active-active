@@ -122,7 +122,7 @@ class EvenPartitionIntegrationTest {
                         ? batch.records().size() / 2
                         : batch.records().size();
                 if (commitCount < batch.records().size()) { didPartialPrefix = true; }
-                var result = consumer.commit(batch.processedPrefix(commitCount)).toCompletableFuture().join();
+                var result = consumer.commit(batch.processedPrefix(commitCount));
                 assertEquals(CommitResult.Status.CONFIRMED, result.status());
                 for (String id : result.locallyCompletedIds()) {
                     assertTrue(partialCommitted.add(id), "duplicate delivery across partial commit: " + id);
@@ -156,7 +156,7 @@ class EvenPartitionIntegrationTest {
             while (deliveredAfter.size() < afterSwitch.size() && System.nanoTime() < deadline) {
                 var batch = target.poll(Duration.ofMillis(100));
                 if (batch.isEmpty()) { continue; }
-                var commit = target.commit(batch.processed()).toCompletableFuture().join();
+                var commit = target.commit(batch.processed());
                 assertEquals(CommitResult.Status.CONFIRMED, commit.status());
                 deliveredAfter.addAll(commit.locallyCompletedIds());
             }

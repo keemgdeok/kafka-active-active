@@ -65,7 +65,7 @@ class NetworkFaultTest {
             writer.send(EventCodec.raw(topic, events.getFirst(), UUID.randomUUID())).get(5, TimeUnit.SECONDS);
             writer.commitTransaction();
             assertEquals(CommitResult.Status.CONFIRMED,
-                    consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join().status());
+                    consumer.commit(awaitBatch(consumer).processed()).status());
             writer.beginTransaction();
             for (var event : events.subList(1, events.size())) {
                 writer.send(EventCodec.raw(topic, event, UUID.randomUUID()));
@@ -75,9 +75,7 @@ class NetworkFaultTest {
             assertEquals(events.size() - 1, batch.records().size());
             var delay = KAFKA.proxyB.toxics().timeout("slow-completion-acks", ToxicDirection.UPSTREAM, 0);
             try {
-                var result = consumer.commit(batch.processed()).toCompletableFuture();
-                assertTrue(result.isDone());
-                var commit = result.join();
+                var commit = consumer.commit(batch.processed());
                 assertEquals(CommitResult.Status.LOCAL_ONLY, commit.status());
                 assertEquals(batch.records().size(), commit.locallyCompletedIds().size());
                 assertTrue(commit.peerConfirmedIds().size() < commit.locallyCompletedIds().size());
@@ -108,7 +106,7 @@ class NetworkFaultTest {
             writer.send(EventCodec.raw(topic, events.getFirst(), UUID.randomUUID())).get(5, TimeUnit.SECONDS);
             writer.commitTransaction();
             assertEquals(CommitResult.Status.CONFIRMED,
-                    consumer.commit(awaitBatch(consumer).processed()).toCompletableFuture().join().status());
+                    consumer.commit(awaitBatch(consumer).processed()).status());
             writer.beginTransaction();
             for (var event : events.subList(1, events.size())) {
                 writer.send(EventCodec.raw(topic, event, UUID.randomUUID()));
@@ -118,7 +116,7 @@ class NetworkFaultTest {
             assertEquals(events.size() - 1, batch.records().size());
             var delay = KAFKA.proxyB.toxics().latency("moderate-completion-acks", ToxicDirection.DOWNSTREAM, 250);
             try {
-                var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+                var commit = consumer.commit(batch.processed());
                 assertEquals(CommitResult.Status.CONFIRMED, commit.status());
                 assertEquals(batch.records().size(), commit.locallyCompletedIds().size());
                 assertEquals(commit.locallyCompletedIds(), commit.peerConfirmedIds());
@@ -192,7 +190,7 @@ class NetworkFaultTest {
         writer.send(EventCodec.raw(topic, event, UUID.randomUUID())).get(5, TimeUnit.SECONDS);
         var batch = awaitBatch(consumer);
         assertEquals(List.of(event), batch.records().stream().map(delivery -> delivery.event()).toList());
-        return consumer.commit(batch.processed()).toCompletableFuture().join();
+        return consumer.commit(batch.processed());
     }
 
     @ParameterizedTest(name = "seed={0} lost ACK, asymmetric cut, hot key and live repair") @MethodSource("seeds")
@@ -275,7 +273,7 @@ class NetworkFaultTest {
                                 "active", "B", "partition", delivery.partition(), "offset", delivery.offset()));
                     }
                     if (!batch.isEmpty()) {
-                        var result = consumer.commit(batch.processed()).toCompletableFuture().join();
+                        var result = consumer.commit(batch.processed());
                         assertEquals(CommitResult.Status.LOCAL_ONLY, result.status());
                         evidence.record("completion", Map.of("seed", seed, "status", result.status(),
                                 "locally_completed_ids", result.locallyCompletedIds(), "peer_confirmed_ids", result.peerConfirmedIds()));
@@ -394,7 +392,7 @@ class NetworkFaultTest {
                     while (consumedOnB.size() < events.size() && System.nanoTime() < deadline) {
                         var batch = consumer.poll(Duration.ofMillis(100));
                         if (batch.isEmpty()) { continue; }
-                        var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+                        var commit = consumer.commit(batch.processed());
                         assertEquals(CommitResult.Status.LOCAL_ONLY, commit.status());
                         consumedOnB.addAll(commit.locallyCompletedIds());
                     }

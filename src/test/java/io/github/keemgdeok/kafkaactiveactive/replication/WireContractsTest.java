@@ -144,6 +144,28 @@ class WireContractsTest {
                 UUID.randomUUID(), "bad", new byte[32], 256, source, 0, target, 0));
     }
 
+    @Test void customHeadersRoundTripAcrossV1V2AndReplicaWithoutAlteringPayloadIdentityHash() {
+        var headers = java.util.Map.of(
+                "traceparent", "00-11111111111111111111111111111111-2222222222222222-01".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "x-bin", new byte[] {0, -1, 127});
+        var withHeaders = new Event(event.eventId(), event.key(), event.payload(), headers);
+        var legacy = consumed(EventCodec.encode("events", withHeaders));
+        var raw = consumed(EventCodec.raw("events", withHeaders, UUID.randomUUID()));
+        var replica = consumed(EventCodec.replica("events", raw, 1_024));
+        var legacyWithoutHeaders = consumed(EventCodec.encode("events", event));
+        byte[] expectedHash = EventCodec.identity(legacyWithoutHeaders, 1_024).hash();
+
+        for (var record : java.util.List.of(legacy, raw, replica)) {
+            assertEquals(withHeaders, EventCodec.event(record, 1_024));
+            assertArrayEquals(expectedHash, EventCodec.identity(record, 1_024).hash());
+        }
+        // Oversized custom header fails maxBytes validation.
+        assertThrows(IllegalArgumentException.class, () -> EventCodec.identity(raw, 40));
+        // Duplicate custom header fails closed on decode.
+        raw.headers().add(new RecordHeader("x-bin", new byte[] {9}));
+        assertThrows(IllegalArgumentException.class, () -> EventCodec.event(raw, 1_024));
+    }
+
     private ReplicationAck acknowledgement() {
         return new ReplicationAck(UUID.randomUUID(), event.eventId(), EventCodec.hash(event.key(), event.payload()),
                 event.partition(), source, 70, target, 8);

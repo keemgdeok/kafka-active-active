@@ -38,7 +38,7 @@ class LegacyUpgradeIntegrationTest {
             for(var props:List.of(pair.aProperties(),pair.bProperties())) { NativeLog.write(props,EventCodec.encode(topic,done)); }
             try(var old=new ActiveKafkaConsumer(settings,pair.aProperties(),pair.bProperties())) {
                 var batch=batch(old); assertEquals(List.of(done),batch.records().stream().map(Batch.Delivery::event).toList());
-                assertEquals(CommitResult.Status.CONFIRMED,old.commit(batch.processed()).toCompletableFuture().join().status());
+                assertEquals(CommitResult.Status.CONFIRMED,old.commit(batch.processed()).status());
             }
             for(var props:List.of(pair.aProperties(),pair.bProperties())) { NativeLog.write(props,EventCodec.encode(topic,unfinished)); }
             NativeLog.write(pair.aProperties(),EventCodec.encode(topic,oneSided));
@@ -85,7 +85,7 @@ class LegacyUpgradeIntegrationTest {
                             assertNotEquals(done.eventId(),delivery.event().eventId(),"legacy completion lost after v2 retry");
                             assertTrue(calls.add(delivery.event().eventId()),"completed ID reached handler twice");
                         }
-                        if(!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED,consumer.commit(batch.processed()).toCompletableFuture().join().status()); }
+                        if(!batch.isEmpty()) { assertEquals(CommitResult.Status.CONFIRMED,consumer.commit(batch.processed()).status()); }
                     }
                     assertEquals(5,consumer.status().completedIds());
                 }

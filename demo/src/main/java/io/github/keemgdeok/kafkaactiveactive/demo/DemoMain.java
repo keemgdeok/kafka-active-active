@@ -85,7 +85,7 @@ public final class DemoMain {
                             int invocation = calls.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
                             evidence.record("handler", Map.of("id", id, "invocation", invocation));
                         }
-                        var result = consumer.commit(batch.processed()).toCompletableFuture().join();
+                        var result = consumer.commit(batch.processed());
                         if (result.status() == CommitResult.Status.UNKNOWN) { throw new IllegalStateException("uncertain consumer completion"); }
                         completed.addAll(result.locallyCompletedIds());
                         evidence.record("consumer_commit", Map.of("status", result.status(), "local_ids", result.locallyCompletedIds().size()));

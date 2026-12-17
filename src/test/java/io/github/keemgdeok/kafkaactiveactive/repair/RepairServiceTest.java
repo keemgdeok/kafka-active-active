@@ -382,6 +382,38 @@ class RepairServiceTest {
         }
     }
 
+    @Test
+    void metricsListenerObservesRepairSuccessAndFailureWithoutCorruptingResult() {
+        var events = new ArrayList<String>();
+        io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener throwing =
+                new io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener() {
+                    @Override public void onRepairCompleted(String topic, RepairReport report, Duration duration) {
+                        events.add("completed:" + topic + ":" + report.copiedToB());
+                        throw new RuntimeException("metrics boom");
+                    }
+                    @Override public void onRepairFailed(String topic, RepairException.Reason reason,
+                                                         String message, Duration duration) {
+                        events.add("failed:" + topic + ":" + reason);
+                        throw new RuntimeException("metrics boom");
+                    }
+                };
+        var config = RepairConfig.defaults("events");
+        FakeLog left = new FakeLog("cluster-a");
+        FakeLog right = new FakeLog("cluster-b");
+        left.add("evt-1", "kafka", "payload");
+        try (var repair = new RepairService(config, d -> left, d -> right, System::nanoTime, throwing)) {
+            var report = repair.runOnce();
+            assertEquals(1, report.copiedToB());
+        }
+        FakeLog badA = new FakeLog("same-cluster");
+        FakeLog badB = new FakeLog("same-cluster");
+        try (var repair = new RepairService(config, d -> badA, d -> badB, System::nanoTime, throwing)) {
+            var error = assertThrows(RepairException.class, repair::runOnce);
+            assertEquals(RepairException.Reason.INVALID_TOPOLOGY, error.reason());
+        }
+        assertEquals(List.of("completed:events:1", "failed:events:INVALID_TOPOLOGY"), events);
+    }
+
     private static String keyForPartition(int target, int count) {
         for (int i = 0; i < 200; i++) {
             String candidate = "k-" + i;

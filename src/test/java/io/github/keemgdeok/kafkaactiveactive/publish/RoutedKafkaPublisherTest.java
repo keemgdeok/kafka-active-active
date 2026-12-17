@@ -437,6 +437,43 @@ class RoutedKafkaPublisherTest {
         }
     }
 
+    @Test void metricsListenerObservesPublishOutcomesAndThrowingListenerCannotBreakPublisher() throws Exception {
+        var left = new ControlledProducer();
+        var right = new ControlledProducer();
+        var observed = new java.util.concurrent.CopyOnWriteArrayList<PublishResult.Status>();
+        io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener throwing =
+                new io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener() {
+                    @Override public void onPublishCompleted(String topic, PublishResult result, Duration latency) {
+                        assertEquals("events", topic);
+                        assertFalse(latency.isNegative());
+                        observed.add(result.status());
+                        throw new RuntimeException("user metrics failure");
+                    }
+                };
+        try (var pub = new RoutedKafkaPublisher(new PublishConfig("events", TIMEOUT, 2, 64, Duration.ofMillis(200)),
+                left, right, clock::get, throwing)) {
+            pub.observe(0, AB);
+            pub.observe(1, BA);
+            // Oversized custom header rejected before any native write.
+            var oversized = new Event("evt-big", "kafka", new byte[] {1},
+                    Map.of("x-pad", new byte[64]));
+            var rej = pub.send(oversized).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(REJECTED, rej.status());
+            assertTrue(left.history().isEmpty());
+
+            // Normal CONFIRMED publish completes cleanly even when listener throws.
+            var res = pub.send(EVENT).toCompletableFuture();
+            var raw = left.next();
+            left.completeNext();
+            var ack = ack(raw, EVENT, 0, 5);
+            var rec = ack.record("ack");
+            pub.receipt(0, new ConsumerRecord<>(rec.topic(), rec.partition(), 0, rec.key(), rec.value()), AB);
+            assertEquals(CONFIRMED, res.get(2, TimeUnit.SECONDS).status());
+            assertEquals(0, pub.pendingRequests());
+            assertEquals(List.of(REJECTED, CONFIRMED), observed);
+        }
+    }
+
     private static Event eventForPartition(int targetPartition, int partitionCount) {
         for (int i = 0; i < 200; i++) {
             var candidate = new Event("evt-p" + targetPartition + "-" + i, "key-" + i, new byte[] {1, 2});
