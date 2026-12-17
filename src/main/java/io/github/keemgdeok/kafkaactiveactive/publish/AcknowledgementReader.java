@@ -7,12 +7,17 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
+import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
 import io.github.keemgdeok.kafkaactiveactive.replication.LogIdentity;
 import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationConfig;
 
 final class AcknowledgementReader {
-    record Generation(LogIdentity source, LogIdentity target) {}
+    record Generation(LogIdentity source, LogIdentity target, int partitionCount) {
+        Generation(LogIdentity source, LogIdentity target) {
+            this(source, target, EventConstraints.DEFAULT_PARTITION_COUNT);
+        }
+    }
     private record ProbeResult(Generation generation, LogIdentity ackId) {}
     private static final long PROBE_INTERVAL_NANOS = Duration.ofSeconds(1).toNanos();
     private final RoutedKafkaPublisher owner;
@@ -72,11 +77,10 @@ final class AcknowledgementReader {
                 var reader = new KafkaConsumer<byte[], byte[]>(KafkaAccess.reader(source,
                         config.operationTimeout(), 100, config.maxEventBytes()));
                 consumer = reader;
-                var initial = probe(from, to, true);
+                var initial = probe(from, to, true, 0);
                 var generation = initial.generation();
                 var ackId = initial.ackId();
-                var partitions = List.of(new TopicPartition(config.confirmationTopic(), 0),
-                        new TopicPartition(config.confirmationTopic(), 1));
+                var partitions = EventConstraints.topicPartitions(config.confirmationTopic(), generation.partitionCount());
                 reader.assign(partitions);
                 var beginnings = reader.beginningOffsets(partitions, config.operationTimeout());
                 var ends = reader.endOffsets(partitions, config.operationTimeout());
@@ -92,7 +96,7 @@ final class AcknowledgementReader {
                     var records = reader.poll(Duration.ofMillis(100));
                     boolean fullDue = System.nanoTime() >= nextFullProbe;
                     if (fullDue || owner.hasMatchingPending(records)) {
-                        var current = probe(from, to, fullDue);
+                        var current = probe(from, to, fullDue, generation.partitionCount());
                         if (!generation.equals(current.generation()) || !ackId.equals(current.ackId())) { break; }
                         if (fullDue) { nextFullProbe = System.nanoTime() + PROBE_INTERVAL_NANOS; }
                     }
@@ -117,17 +121,24 @@ final class AcknowledgementReader {
             }
         }
     }
-    private ProbeResult probe(KafkaAccess sourceAccess, KafkaAccess targetAccess, boolean fullBusinessChecks) {
+    private ProbeResult probe(KafkaAccess sourceAccess, KafkaAccess targetAccess,
+                              boolean fullBusinessChecks, int expectedPartitionCount) {
         long end = KafkaAccess.deadline(config.operationTimeout());
         var pendingSource = sourceAccess.beginIdentities(
                 List.of(config.topic(), config.confirmationTopic()),
-                fullBusinessChecks ? config.topic() : null);
-        var pendingTarget = targetAccess.beginIdentity(config.topic(), fullBusinessChecks);
-        var sourceIds = pendingSource.finishAll(end);
-        var targetId = pendingTarget.finish(end);
-        var sourceId = sourceIds.get(config.topic());
-        var ackId = sourceIds.get(config.confirmationTopic());
+                fullBusinessChecks ? config.topic() : null, expectedPartitionCount);
+        var pendingTarget = targetAccess.beginIdentity(config.topic(), fullBusinessChecks, expectedPartitionCount);
+        var sourceTopics = pendingSource.finishAllTopics(end);
+        var targetTopic = pendingTarget.finishTopic(end);
+        var sourceTopic = sourceTopics.get(config.topic());
+        var ackTopic = sourceTopics.get(config.confirmationTopic());
+        if (sourceTopic.partitionCount() != targetTopic.partitionCount()
+                || sourceTopic.partitionCount() != ackTopic.partitionCount()) {
+            throw new IllegalArgumentException("topic partition count mismatch across clusters or confirmation topic");
+        }
+        var sourceId = sourceTopic.identity();
+        var targetId = targetTopic.identity();
         config.groupId(sourceId, targetId);
-        return new ProbeResult(new Generation(sourceId, targetId), ackId);
+        return new ProbeResult(new Generation(sourceId, targetId, sourceTopic.partitionCount()), ackTopic.identity());
     }
 }

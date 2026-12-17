@@ -2,8 +2,11 @@ package io.github.keemgdeok.kafkaactiveactive.consume;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.charset.StandardCharsets;
 
 import java.time.Duration;
 import java.util.List;
@@ -47,7 +50,38 @@ class CompletionMarkerTest {
         assertNotEquals(a.completionTopic(), ConsumerSettings.defaults("events", "b").completionTopic());
         assertNotEquals(a.completionTopic(), ConsumerSettings.defaults("other", "a").completionTopic());
         assertNotEquals(a.transactionalId(0), a.transactionalId(1));
-        assertThrows(IllegalArgumentException.class, () -> a.transactionalId(2));
+        assertNotEquals(a.transactionalId(1), a.transactionalId(2));
+        assertNotEquals(a.transactionalId(2), a.transactionalId(3));
+        assertNotNull(a.transactionalId(255));
+        assertThrows(IllegalArgumentException.class, () -> a.transactionalId(-1));
+        assertThrows(IllegalArgumentException.class, () -> a.transactionalId(256));
+    }
+
+    @Test void completionMarkerRoundTripsForEvenPartitionCountsAndRejectsOutOfRange() {
+        var event = new io.github.keemgdeok.kafkaactiveactive.publish.Event("evt-p3", "k-p3", new byte[] {7, 8});
+        String keyForP3 = null;
+        for (int i = 0; i < 100; i++) {
+            String candidate = "key-" + i;
+            if (new io.github.keemgdeok.kafkaactiveactive.publish.Event("id", candidate, new byte[0]).partition(4) == 3) {
+                keyForP3 = candidate;
+                break;
+            }
+        }
+        assertNotNull(keyForP3);
+        var record = new ConsumerRecord<>("events", 3, 0,
+                keyForP3.getBytes(StandardCharsets.UTF_8), event.payload());
+        record.headers().add(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.EVENT_ID_HEADER,
+                "evt-p3".getBytes(StandardCharsets.UTF_8));
+        record.headers().add(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.FORMAT_HEADER, new byte[] {1});
+        var marker = CompletionMarker.event(record, 1_024, 4);
+        assertEquals(3, marker.partition());
+        var encoded = marker.record("completed");
+        var decoded = CompletionMarker.decode(new ConsumerRecord<>(encoded.topic(), encoded.partition(), 0,
+                encoded.key(), encoded.value()), 1_024, 4);
+        assertEquals(3, decoded.partition());
+        assertTrue(marker.matches(decoded));
+        assertThrows(IllegalStateException.class, () -> CompletionMarker.decode(
+                new ConsumerRecord<>(encoded.topic(), encoded.partition(), 0, encoded.key(), encoded.value()), 1_024, 2));
     }
 
     @Test void replayTimeoutAndLedgerPollBatchSizeAreDecoupledFromOperationTimeout() {

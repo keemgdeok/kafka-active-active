@@ -17,10 +17,17 @@ record CompletionMarker(String id, int partition, byte[] hash) {
         return partition == other.partition && Arrays.equals(hash, other.hash);
     }
     static CompletionMarker event(ConsumerRecord<byte[], byte[]> record, int maxBytes) {
-        var identity = EventCodec.identity(record, maxBytes);
+        return event(record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+    static CompletionMarker event(ConsumerRecord<byte[], byte[]> record, int maxBytes, int partitionCount) {
+        var identity = EventCodec.identity(record, maxBytes, partitionCount);
         return new CompletionMarker(identity.id(), record.partition(), identity.hash());
     }
     static CompletionMarker decode(ConsumerRecord<byte[], byte[]> record, int maxBytes) {
+        return decode(record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+    static CompletionMarker decode(ConsumerRecord<byte[], byte[]> record, int maxBytes, int partitionCount) {
+        EventConstraints.validatePartitionCount(partitionCount);
         if (record.key() == null || record.value() == null || record.key().length > maxBytes
                 || record.value().length != 37) {
             throw new IllegalStateException("invalid completion marker or tombstone");
@@ -32,7 +39,7 @@ record CompletionMarker(String id, int partition, byte[] hash) {
         buffer.get(hash);
         String id = EventCodec.utf8(record.key());
         if (id.isBlank() || partition != record.partition() || partition < 0
-                || partition >= EventConstraints.PARTITION_COUNT) {
+                || partition >= partitionCount) {
             throw new IllegalStateException("invalid completion identity/partition");
         }
         return new CompletionMarker(id, partition, hash);

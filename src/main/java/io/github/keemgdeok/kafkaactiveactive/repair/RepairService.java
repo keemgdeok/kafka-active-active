@@ -110,9 +110,16 @@ public final class RepairService implements AutoCloseable {
                     throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
                             "A and B identify the same Kafka cluster");
                 }
-                RepairIndex index = new RepairIndex(config);
-                scan(a, initialA, Map.of(0, 0L, 1, 0L), index, 0, deadline);
-                scan(b, initialB, Map.of(0, 0L, 1, 0L), index, 1, deadline);
+                if (initialA.partitions().size() != initialB.partitions().size()) {
+                    throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
+                            "A and B have different partition counts: "
+                                    + initialA.partitions().size() + " vs " + initialB.partitions().size());
+                }
+                int partitionCount = initialA.partitions().size();
+                Map<Integer, Long> startOffsets = zeros(partitionCount);
+                RepairIndex index = new RepairIndex(config, partitionCount);
+                scan(a, initialA, startOffsets, index, 0, deadline);
+                scan(b, initialB, startOffsets, index, 1, deadline);
 
                 var boundaryA = a.capture();
                 var boundaryB = b.capture();
@@ -153,13 +160,27 @@ public final class RepairService implements AutoCloseable {
         }
     }
 
+    private static Map<Integer, Long> zeros(int partitionCount) {
+        var offsets = new java.util.HashMap<Integer, Long>(partitionCount);
+        for (int partition = 0; partition < partitionCount; partition++) {
+            offsets.put(partition, 0L);
+        }
+        return Map.copyOf(offsets);
+    }
+
     private static Map<Integer, Long> ends(RepairReport.LogBoundary boundary) {
-        return Map.of(0, boundary.partitions().get(0).end(), 1, boundary.partitions().get(1).end());
+        var offsets = new java.util.HashMap<Integer, Long>(boundary.partitions().size());
+        boundary.partitions().forEach((partition, bounds) -> offsets.put(partition, bounds.end()));
+        return Map.copyOf(offsets);
     }
 
     private static void requireRetainedBeginning(RepairReport.LogBoundary boundary) {
-        if (!boundary.partitions().keySet().equals(java.util.Set.of(0, 1))) {
-            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY, "expected partitions 0 and 1");
+        int count = boundary.partitions().size();
+        if (!EventConstraints.isValidPartitionCount(count)
+                || !boundary.partitions().keySet().equals(EventConstraints.partitionIds(count))) {
+            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
+                    "expected an even number (2.." + EventConstraints.MAX_PARTITION_COUNT
+                            + ") of contiguous partitions starting at 0");
         }
         if (boundary.partitions().values().stream().anyMatch(p -> p.beginning() != 0
                 || p.end() < 0 || p.leaderEpoch() < 0)) {
@@ -191,7 +212,7 @@ public final class RepairService implements AutoCloseable {
             queued.clear();
             pendingBytes[0] = 0;
         };
-        source.scan(boundary, Map.of(0, 0L, 1, 0L), record -> {
+        source.scan(boundary, zeros(boundary.partitions().size()), record -> {
             deadline.remaining();
             String id = index.missingIdOnOtherSide(record, side);
             if (id != null && !queued.contains(id)) {

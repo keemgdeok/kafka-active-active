@@ -45,6 +45,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private final Map<String, Object> peerProperties;
     private final KafkaConsumer<byte[], byte[]> input;
     private final CompletionLedger ledger;
+    private final int partitionCount;
     private final String inputTopicId;
     private final java.util.function.BiConsumer<Integer, CommitPoint> commitHook;
     private final LongSupplier peerRetryClock;
@@ -89,6 +90,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         KafkaAccess.writer(peerProperties, settings.operationTimeout(), settings.maxEventBytes());
         this.peerProperties = Map.copyOf(peerProperties);
         ledger = new CompletionLedger(settings, activeProperties);
+        partitionCount = ledger.partitionCount();
         KafkaConsumer<byte[], byte[]> reader = null;
         try {
             inputTopicId = ledger.businessTopicId();
@@ -142,7 +144,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             for (TopicPartition partition : input.assignment()) {
                 ends.put(partition.partition(), input.position(partition, settings.operationTimeout()));
             }
-            outstanding = new DeliveryWindow(records, ends, completed, settings.maxEventBytes());
+            outstanding = new DeliveryWindow(records, ends, completed, settings.maxEventBytes(), partitionCount);
             filtered += outstanding.filtered();
             if (outstanding.batch().isEmpty()) {
                 DeliveryWindow.Plan skipPlan = outstanding.plan(outstanding.batch().processed());
@@ -272,7 +274,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         try {
             boolean openedPeer = peer == null;
             if (openedPeer) {
-                peer = new CompletionLedger(settings, peerProperties, deadline);
+                peer = new CompletionLedger(settings, peerProperties, deadline, partitionCount);
                 peerBoundary = peer.snapshot(deadline);
                 if (peerBoundary.clusterId().equals(ledgerBoundary.clusterId())) {
                     throw new IllegalStateException("peer aliases the active Kafka cluster");

@@ -34,7 +34,11 @@ public record Event(String eventId, String key, byte[] payload) {
     }
 
     public int partition() {
-        return EventConstraints.partition(key.getBytes(StandardCharsets.UTF_8));
+        return partition(EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    public int partition(int partitionCount) {
+        return EventConstraints.partition(key.getBytes(StandardCharsets.UTF_8), partitionCount);
     }
 
     long sizeBytes() {

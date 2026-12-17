@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
+import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
@@ -20,6 +21,12 @@ final class DeliveryWindow {
 
     DeliveryWindow(List<ConsumerRecord<byte[], byte[]>> raw, Map<Integer, Long> ends,
                    CompletedIndex completed, int maxEventBytes) {
+        this(raw, ends, completed, maxEventBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    DeliveryWindow(List<ConsumerRecord<byte[], byte[]>> raw, Map<Integer, Long> ends,
+                   CompletedIndex completed, int maxEventBytes, int partitionCount) {
+        EventConstraints.validatePartitionCount(partitionCount);
         this.raw = List.copyOf(raw);
         this.ends = Map.copyOf(ends);
         this.completed = completed;
@@ -30,12 +37,12 @@ final class DeliveryWindow {
             if (oldOffset != null && record.offset() <= oldOffset) {
                 throw new IllegalStateException("unordered input partition");
             }
-            var marker = CompletionMarker.event(record, maxEventBytes);
+            var marker = CompletionMarker.event(record, maxEventBytes, partitionCount);
             rawIdentities.add(marker);
             var old = identities.putIfAbsent(marker.id(), marker);
             if (old != null && !old.matches(marker)) { throw new IllegalStateException("batch ID content conflict"); }
             if (!completed.contains(marker) && old == null) {
-                deliveries.add(new Batch.Delivery(EventCodec.event(record, maxEventBytes),
+                deliveries.add(new Batch.Delivery(EventCodec.event(record, maxEventBytes, partitionCount),
                         record.partition(), record.offset()));
             }
         }

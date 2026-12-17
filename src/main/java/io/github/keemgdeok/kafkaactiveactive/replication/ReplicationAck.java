@@ -19,7 +19,7 @@ public record ReplicationAck(UUID attempt, String eventId, byte[] hash, int part
         Objects.requireNonNull(target, "target");
         hash = hash.clone();
         if (eventId.isBlank() || !StandardCharsets.UTF_8.newEncoder().canEncode(eventId)
-                || hash.length != 32 || partition < 0 || partition >= EventConstraints.PARTITION_COUNT
+                || hash.length != 32 || partition < 0 || partition >= EventConstraints.MAX_PARTITION_COUNT
                 || sourceOffset < 0 || targetOffset < 0 || source.clusterId().equals(target.clusterId())) {
             throw new IllegalArgumentException("invalid replication ACK evidence");
         }

@@ -45,7 +45,7 @@ public record ConsumerSettings(String topic, String groupId, Duration operationT
 
     public String completionTopic() { return "__kaa_completed_" + namespace(); }
     public String transactionalId(int partition) {
-        if (partition < 0 || partition >= EventConstraints.PARTITION_COUNT) {
+        if (partition < 0 || partition >= EventConstraints.MAX_PARTITION_COUNT) {
             throw new IllegalArgumentException("invalid partition");
         }
         return "kaa-" + namespace() + "-" + partition;

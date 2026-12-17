@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
 
 public final class CompletionReplicator {
@@ -29,6 +30,11 @@ public final class CompletionReplicator {
     public synchronized Report runOnce() {
         long deadline = System.nanoTime() + Duration.ofMinutes(5).toNanos();
         try (var a = new CompletionLedger(settings, clusterA); var b = new CompletionLedger(settings, clusterB)) {
+            if (a.partitionCount() != b.partitionCount()) {
+                throw new IllegalArgumentException(
+                        "business topic partition count mismatch between clusters: "
+                                + a.partitionCount() + " vs " + b.partitionCount());
+            }
             a.requireGroupStopped();
             b.requireGroupStopped();
             a.fenceStoppedGroup();
@@ -38,9 +44,10 @@ public final class CompletionReplicator {
             if (boundaryA.clusterId().equals(boundaryB.clusterId())) {
                 throw new IllegalArgumentException("completion replication requires independent clusters");
             }
+            var allPartitions = EventConstraints.partitionIds(a.partitionCount());
             var merged = new MergedIndex(settings);
-            a.replay(boundaryA, Set.of(0, 1), deadline, marker -> merged.add(marker, 0));
-            b.replay(boundaryB, Set.of(0, 1), deadline, marker -> merged.add(marker, 1));
+            a.replay(boundaryA, allPartitions, deadline, marker -> merged.add(marker, 0));
+            b.replay(boundaryB, allPartitions, deadline, marker -> merged.add(marker, 1));
             long copiedA = flushMissing(a, merged.missingOn(0), deadline);
             long copiedB = flushMissing(b, merged.missingOn(1), deadline);
             a.verify(boundaryA);

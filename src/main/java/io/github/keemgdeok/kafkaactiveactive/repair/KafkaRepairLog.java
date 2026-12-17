@@ -33,7 +33,7 @@ final class KafkaRepairLog implements RepairLog {
     private final Admin admin;
     private final KafkaConsumer<byte[], byte[]> consumer;
     private final KafkaProducer<byte[], byte[]> producer;
-    private final List<TopicPartition> partitions;
+    private int partitionCount;
 
     KafkaRepairLog(RepairConfig config, Map<String, Object> properties, Deadline deadline) {
         this.config = config;
@@ -46,7 +46,6 @@ final class KafkaRepairLog implements RepairLog {
             consumer = reader;
             producer = new KafkaProducer<>(KafkaAccess.writer(properties, RPC_TIMEOUT,
                     Duration.ofMillis(Math.min(1_000L, config.runTimeout().toMillis())), config.maxEventBytes()));
-            partitions = List.of(new TopicPartition(config.topic(), 0), new TopicPartition(config.topic(), 1));
         } catch (RuntimeException failure) {
             if (reader != null) {
                 reader.close(CloseOptions.timeout(Duration.ZERO));
@@ -60,9 +59,12 @@ final class KafkaRepairLog implements RepairLog {
     public RepairReport.LogBoundary capture() {
         deadline.remaining();
         var topic = await(admin.describeTopics(List.of(config.topic())).allTopicNames()).get(config.topic());
-        if (topic.topicId().equals(Uuid.ZERO_UUID) || topic.partitions().size() != EventConstraints.PARTITION_COUNT
+        int count = topic.partitions().size();
+        if (topic.topicId().equals(Uuid.ZERO_UUID) || !EventConstraints.isValidPartitionCount(count)
                 || topic.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
-            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY, "expected topic ID and two RF=1 partitions");
+            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
+                    "expected topic ID and an even number (2.."
+                            + EventConstraints.MAX_PARTITION_COUNT + ") of RF=1 partitions");
         }
         var resource = new ConfigResource(ConfigResource.Type.TOPIC, config.topic());
         var topicConfig = await(admin.describeConfigs(List.of(resource)).all()).get(resource);
@@ -73,13 +75,18 @@ final class KafkaRepairLog implements RepairLog {
                     "repair requires cleanup.policy=delete and retention.ms/bytes=-1");
         }
         String clusterId = await(admin.describeCluster().clusterId());
+        var topicPartitions = EventConstraints.topicPartitions(config.topic(), count);
         var options = new ListOffsetsOptions(IsolationLevel.READ_COMMITTED);
-        var beginning = await(admin.listOffsets(Map.of(partitions.get(0), OffsetSpec.earliest(),
-                partitions.get(1), OffsetSpec.earliest()), options).all());
-        var ends = await(admin.listOffsets(Map.of(partitions.get(0), OffsetSpec.latest(),
-                partitions.get(1), OffsetSpec.latest()), options).all());
-        Map<Integer, RepairReport.PartitionBoundary> bounds = new HashMap<>();
-        for (TopicPartition partition : partitions) {
+        Map<TopicPartition, OffsetSpec> earliestSpecs = new HashMap<>(count);
+        Map<TopicPartition, OffsetSpec> latestSpecs = new HashMap<>(count);
+        for (TopicPartition partition : topicPartitions) {
+            earliestSpecs.put(partition, OffsetSpec.earliest());
+            latestSpecs.put(partition, OffsetSpec.latest());
+        }
+        var beginning = await(admin.listOffsets(earliestSpecs, options).all());
+        var ends = await(admin.listOffsets(latestSpecs, options).all());
+        Map<Integer, RepairReport.PartitionBoundary> bounds = new HashMap<>(count);
+        for (TopicPartition partition : topicPartitions) {
             var end = ends.get(partition);
             if (beginning.get(partition).offset() != 0 || end.leaderEpoch().isEmpty()) {
                 throw new RepairException(RepairException.Reason.LOG_CHANGED,
@@ -88,6 +95,7 @@ final class KafkaRepairLog implements RepairLog {
             bounds.put(partition.partition(), new RepairReport.PartitionBoundary(0, end.offset(),
                     end.leaderEpoch().orElseThrow()));
         }
+        partitionCount = count;
         return new RepairReport.LogBoundary(clusterId, topic.topicId().toString(), bounds);
     }
 
@@ -95,14 +103,15 @@ final class KafkaRepairLog implements RepairLog {
     public void scan(RepairReport.LogBoundary boundary, Map<Integer, Long> from,
                      Consumer<ConsumerRecord<byte[], byte[]>> visitor) {
         verify(boundary);
-        consumer.assign(partitions);
-        for (TopicPartition partition : partitions) {
+        var topicPartitions = EventConstraints.topicPartitions(config.topic(), boundary.partitions().size());
+        consumer.assign(topicPartitions);
+        for (TopicPartition partition : topicPartitions) {
             consumer.seek(partition, from.get(partition.partition()));
         }
         while (true) {
             deadline.remaining();
             boolean complete = true;
-            for (TopicPartition partition : partitions) {
+            for (TopicPartition partition : topicPartitions) {
                 if (consumer.position(partition, deadline.operationTimeout())
                         < boundary.partitions().get(partition.partition()).end()) {
                     complete = false;
@@ -135,10 +144,11 @@ final class KafkaRepairLog implements RepairLog {
                             Consumer<ConsumerRecord<byte[], byte[]>> onAcked) {
         deadline.remaining();
         var pending = new ArrayList<Map.Entry<ConsumerRecord<byte[], byte[]>, Future<RecordMetadata>>>(records.size());
+        int count = partitionCount > 0 ? partitionCount : EventConstraints.DEFAULT_PARTITION_COUNT;
         for (var record : records) {
             deadline.remaining();
             var copy = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.replica(
-                    config.topic(), record, config.maxEventBytes());
+                    config.topic(), record, config.maxEventBytes(), count);
             pending.add(Map.entry(record, producer.send(copy)));
         }
         for (var entry : pending) {

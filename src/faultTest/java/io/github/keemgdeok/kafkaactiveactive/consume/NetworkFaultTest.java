@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -347,6 +349,77 @@ class NetworkFaultTest {
             evidence.record("verified",Map.of("seed",seed,"missing",0,"old_receipt_reused",false,
                     "extra_raw_on_peer",0,"immutable_degraded",true));
         } finally { replication.close(); KAFKA.heal(); }
+    }
+
+    @ParameterizedTest(name = "seed={0} 4-partition outage fallback and manual switch") @MethodSource("seeds")
+    void fourPartitionOutageFallsBackAcrossAllPartitionsAndSwitchesCleanly(int seed) throws Exception {
+        String topic = "four-part-fault-" + UUID.randomUUID();
+        KAFKA.createTopic(topic, 4);
+        var settings = settings(topic);
+        var events = new ArrayList<Event>();
+        Map<Integer, String> keyByPartition = new HashMap<>();
+        for (int i = 0; i < 500 && keyByPartition.size() < 4; i++) {
+            String key = "fault-key-" + seed + "-" + i;
+            keyByPartition.putIfAbsent(new Event("p", key, new byte[0]).partition(4), key);
+        }
+        assertEquals(4, keyByPartition.size());
+        for (int seq = 0; seq < 3; seq++) {
+            for (int p = 0; p < 4; p++) {
+                String id = "fp-" + seed + "-p" + p + "-" + seq;
+                events.add(new Event(id, keyByPartition.get(p), id.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            }
+        }
+        try (var evidence = new JsonlEvidence(Path.of("build/reports/faultTest", "four-partition-" + seed + ".jsonl"))) {
+            var config = new PublishConfig(topic, Duration.ofSeconds(3), 16, 4_096, Duration.ofSeconds(5));
+            try (var replication = ReplicationFixture.start(topic, KAFKA.aDirect(), KAFKA.bDirect());
+                 var publisher = ReplicationFixture.ready(RoutedKafkaPublisher.open(config, KAFKA.aProxied(), KAFKA.bDirect()))) {
+                // Phase 1: healthy publish across all 4 partitions
+                for (int i = 0; i < 4; i++) {
+                    var res = publisher.send(events.get(i)).toCompletableFuture().get(8, TimeUnit.SECONDS);
+                    assertEquals(PublishResult.Status.CONFIRMED, res.status());
+                    assertEquals(events.get(i).partition(4), res.partition());
+                }
+                // Phase 2: cut cluster A via proxy; fallback writes all 4 partitions to B
+                KAFKA.proxyA.disable();
+                for (int i = 4; i < events.size(); i++) {
+                    var res = publisher.send(events.get(i)).toCompletableFuture().get(8, TimeUnit.SECONDS);
+                    assertEquals(PublishResult.Status.ACCEPTED_DEGRADED, res.status());
+                    assertEquals(PublishResult.Evidence.DIRECT_RAW_ACK, res.clusterB().evidence());
+                    assertEquals(events.get(i).partition(4), res.partition());
+                }
+                // Consume all 12 events on B while A is disconnected -> LOCAL_ONLY
+                Set<String> consumedOnB = new HashSet<>();
+                try (var consumer = new ActiveKafkaConsumer(settings, KAFKA.bDirect(), KAFKA.aProxied())) {
+                    long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+                    while (consumedOnB.size() < events.size() && System.nanoTime() < deadline) {
+                        var batch = consumer.poll(Duration.ofMillis(100));
+                        if (batch.isEmpty()) { continue; }
+                        var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+                        assertEquals(CommitResult.Status.LOCAL_ONLY, commit.status());
+                        consumedOnB.addAll(commit.locallyCompletedIds());
+                    }
+                    assertEquals(events.size(), consumedOnB.size());
+                }
+            }
+            // Phase 3: heal A, prepare manual switch B -> A, verify 0 redeliveries across all 4 partitions
+            KAFKA.heal();
+            var prepared = new GroupTransition(settings, KAFKA.bDirect(), KAFKA.aDirect(), () -> true).prepare();
+            assertEquals(events.size(), prepared.completionReport().completedIds());
+            try (var target = prepared.startTarget()) {
+                long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+                while (target.status().filteredRecords() < events.size() && System.nanoTime() < deadline) {
+                    assertTrue(target.poll(Duration.ofMillis(100)).isEmpty());
+                }
+                assertEquals(0, target.status().deliveredEvents());
+                assertTrue(target.status().filteredRecords() >= events.size());
+            }
+            EventAudit.read(KAFKA.aDirect(), List.of(topic), events).requireComplete();
+            EventAudit.read(KAFKA.bDirect(), List.of(topic), events).requireComplete();
+            evidence.record("verified", Map.of("seed", seed, "partitions", 4, "events", events.size(),
+                    "completed_redeliveries", 0));
+        } finally {
+            KAFKA.heal();
+        }
     }
 
     private static ConsumerSettings settings(String topic) {

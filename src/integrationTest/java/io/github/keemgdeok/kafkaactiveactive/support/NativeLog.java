@@ -18,7 +18,14 @@ public final class NativeLog {
     public static List<ConsumerRecord<byte[], byte[]>> read(Map<String, Object> properties, String topic) {
         var reader = new KafkaConsumer<byte[], byte[]>(KafkaAccess.reader(properties, Duration.ofSeconds(5), 100, 900_000));
         try {
-            var partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
+            var infos = reader.partitionsFor(topic, Duration.ofSeconds(5));
+            if (infos == null || infos.isEmpty()) {
+                throw new AssertionError("topic metadata unavailable: " + topic);
+            }
+            var partitions = new ArrayList<TopicPartition>(infos.size());
+            for (int partition = 0; partition < infos.size(); partition++) {
+                partitions.add(new TopicPartition(topic, partition));
+            }
             reader.assign(partitions); reader.seekToBeginning(partitions);
             var end = reader.endOffsets(partitions, Duration.ofSeconds(5));
             var records = new ArrayList<ConsumerRecord<byte[], byte[]>>();

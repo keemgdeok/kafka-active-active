@@ -139,12 +139,20 @@ public final class ReplicationService implements AutoCloseable {
                         long end = deadline(config.operationTimeout());
                         var pendingSource = source.beginIdentity(config.topic(), true);
                         var pendingTarget = target.beginIdentity(config.topic(), true);
-                        var sourceId = pendingSource.finish(end);
-                        var targetId = pendingTarget.finish(end);
+                        var sourceTopic = pendingSource.finishTopic(end);
+                        var targetTopic = pendingTarget.finishTopic(end);
+                        if (sourceTopic.partitionCount() != targetTopic.partitionCount()) {
+                            throw new IllegalArgumentException(
+                                    "business topic partition count mismatch between clusters: "
+                                            + sourceTopic.partitionCount() + " vs " + targetTopic.partitionCount());
+                        }
+                        var sourceId = sourceTopic.identity();
+                        var targetId = targetTopic.identity();
+                        int partitionCount = sourceTopic.partitionCount();
                         config.groupId(sourceId, targetId);
                         publish(State.CONNECTING, sourceId, targetId, Map.of(), null);
-                        source.confirmationTopic(config, end);
-                        try (var session = new Session(sourceId, targetId, source, target)) {
+                        source.confirmationTopic(config, partitionCount, end);
+                        try (var session = new Session(sourceId, targetId, partitionCount, source, target)) {
                             replicateUntilClosed(source, target, session);
                         }
                     } catch (GenerationChanged changed) {
@@ -228,7 +236,7 @@ public final class ReplicationService implements AutoCloseable {
                     boolean hitByteLimit = false;
                     while (iterator.hasNext() && pendingRaws < TARGET_PIPELINE_SIZE) {
                         var record = iterator.next();
-                        var identity = EventCodec.identity(record, config.maxEventBytes());
+                        var identity = EventCodec.identity(record, config.maxEventBytes(), session.partitionCount);
                         if (EventCodec.kind(record) == EventCodec.Kind.RAW) {
                             long bytes = (long) record.key().length + record.value().length
                                     + identity.id().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
@@ -240,7 +248,8 @@ public final class ReplicationService implements AutoCloseable {
                             try {
                                 point(Stage.BEFORE_TARGET_APPEND, record);
                                 var future = session.targetProducer.send(
-                                        EventCodec.replica(config.topic(), record, config.maxEventBytes()));
+                                        EventCodec.replica(config.topic(), record, config.maxEventBytes(),
+                                                session.partitionCount));
                                 window.add(new PendingRecord(record, identity, future));
                                 rawBytes += bytes;
                                 pendingRaws++;
@@ -331,8 +340,8 @@ public final class ReplicationService implements AutoCloseable {
 
         private void requireSameLogIdentities(KafkaAccess source, KafkaAccess target, Session session,
                                               long end, boolean fullBusinessChecks) {
-            var pendingSource = source.beginIdentity(config.topic(), fullBusinessChecks);
-            var pendingTarget = target.beginIdentity(config.topic(), fullBusinessChecks);
+            var pendingSource = source.beginIdentity(config.topic(), fullBusinessChecks, session.partitionCount);
+            var pendingTarget = target.beginIdentity(config.topic(), fullBusinessChecks, session.partitionCount);
             if (!session.sourceId.equals(pendingSource.finish(end))
                     || !session.targetId.equals(pendingTarget.finish(end))) {
                 throw new GenerationChanged();
@@ -345,12 +354,14 @@ public final class ReplicationService implements AutoCloseable {
         private final class Session implements AutoCloseable {
             private final LogIdentity sourceId;
             private final LogIdentity targetId;
+            private final int partitionCount;
             private final KafkaConsumer<byte[], byte[]> consumer;
             private KafkaProducer<byte[], byte[]> targetProducer;
             private KafkaProducer<byte[], byte[]> sourceTransaction;
             private boolean pausedForRetry;
-            Session(LogIdentity source, LogIdentity target, KafkaAccess sourceAccess, KafkaAccess targetAccess) {
-                sourceId = source; targetId = target;
+            Session(LogIdentity source, LogIdentity target, int partitionCount,
+                    KafkaAccess sourceAccess, KafkaAccess targetAccess) {
+                sourceId = source; targetId = target; this.partitionCount = partitionCount;
                 var props = KafkaAccess.reader(sourceProperties, config.operationTimeout(),
                         config.maxBatchRecords(), config.maxEventBytes());
                 props.put("group.id", config.groupId(source, target));

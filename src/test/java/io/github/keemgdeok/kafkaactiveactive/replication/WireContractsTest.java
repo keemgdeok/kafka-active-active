@@ -117,6 +117,33 @@ class WireContractsTest {
                 PublishResult.Delivery.UNCONFIRMED, null, null, PublishResult.Evidence.REPLICATION_ACK));
     }
 
+    @Test void fourPartitionWireContractsAndHighPartitionAckRoundTrip() {
+        String keyForP2 = null;
+        for (int i = 0; i < 100; i++) {
+            var candidate = new Event("evt-" + i, "k-" + i, new byte[] {9, 8});
+            if (candidate.partition(4) == 2) {
+                keyForP2 = candidate.key();
+                break;
+            }
+        }
+        assertNotNull(keyForP2);
+        var p2Event = new Event("evt-p2", keyForP2, new byte[] {9, 8});
+        var raw = consumed(EventCodec.raw("events", p2Event, UUID.randomUUID(), 4));
+        assertEquals(2, raw.partition());
+        assertEquals(p2Event, EventCodec.event(raw, 1_024, 4));
+        var replica = consumed(EventCodec.replica("events", raw, 1_024, 4));
+        assertEquals(2, replica.partition());
+        assertThrows(IllegalArgumentException.class, () -> EventCodec.identity(raw, 1_024, 2));
+
+        var highAck = new ReplicationAck(UUID.randomUUID(), "evt-p255", EventCodec.hash(p2Event.key(), p2Event.payload()),
+                255, source, 11, target, 22);
+        var decoded = ReplicationAck.decode(consumed(highAck.record("acks")), 1_024);
+        assertEquals(255, decoded.partition());
+        assertEquals("evt-p255", decoded.eventId());
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationAck(
+                UUID.randomUUID(), "bad", new byte[32], 256, source, 0, target, 0));
+    }
+
     private ReplicationAck acknowledgement() {
         return new ReplicationAck(UUID.randomUUID(), event.eventId(), EventCodec.hash(event.key(), event.payload()),
                 event.partition(), source, 70, target, 8);

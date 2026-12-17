@@ -36,7 +36,7 @@ A single 2-node KRaft cluster requires a 2/2 quorum, so losing either node stops
 
 ![RAW routing to A.P0 and B.P1, replication between Kafka A and B, active consumption from A, and a dashed consumer path from B after a manual switch](assets/kafka-routing-consumer-switch.svg)
 
-If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. Each consumer group reads both partitions on one Kafka at a time. Automatic consumer promotion, cross-cluster distributed transactions, strict per-key ordering during faults, protection against losing the sole surviving copy, and external-sink exactly-once delivery are out of scope.
+If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. Even partitions prefer Cluster A and odd partitions prefer Cluster B. Each consumer group reads all partitions on one Kafka at a time. Automatic consumer promotion, cross-cluster distributed transactions, strict per-key ordering during faults, protection against losing the sole surviving copy, and external-sink exactly-once delivery are out of scope.
 
 ## Java usage
 
@@ -59,7 +59,7 @@ Pass the serialized payload as `byte[]`, handle the [publish result](#delivery-g
 | Input | Requirement |
 |---|---|
 | Connections | Separate `bootstrap.servers` maps and authentication settings for A and B |
-| Event topic | New SDK-only topic with the same name on both sides, 2 partitions, replication factor 1, history retained from offset 0 |
+| Event topic | New SDK-only topic with the same name and matching even partition count (`2..256`, e.g. 2 or 4) on both sides, replication factor 1, history retained from offset 0 |
 | Retention | `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1` |
 | Event size | Default `maxEventBytes` is 900,000 bytes for the UTF-8 event ID, UTF-8 key, and payload combined. Use the same value for the publisher, replication, consumer, and repair. |
 

@@ -59,15 +59,29 @@ public final class KafkaAccess implements AutoCloseable {
         values.put("default.api.timeout.ms", (int) apiTimeout.toMillis());
         return values;
     }
+    public record TopicIdentity(LogIdentity identity, int partitionCount) {}
+
     public LogIdentity identity(String topic, long deadline, boolean business) {
         return beginIdentity(topic, business).finish(deadline);
     }
 
     public PendingIdentity beginIdentity(String topic, boolean fullBusinessChecks) {
-        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null);
+        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null, 0);
+    }
+
+    public PendingIdentity beginIdentity(String topic, boolean fullBusinessChecks, int expectedPartitionCount) {
+        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null, expectedPartitionCount);
     }
 
     public PendingIdentity beginIdentities(Collection<String> topics, String fullBusinessTopic) {
+        return beginIdentities(topics, fullBusinessTopic, 0);
+    }
+
+    public PendingIdentity beginIdentities(Collection<String> topics, String fullBusinessTopic,
+                                           int expectedPartitionCount) {
+        if (expectedPartitionCount != 0) {
+            EventConstraints.validatePartitionCount(expectedPartitionCount);
+        }
         var topicsFuture = admin.describeTopics(topics).allTopicNames();
         var clusterFuture = admin.describeCluster().clusterId();
         KafkaFuture<Map<ConfigResource, Config>> configsFuture = null;
@@ -75,26 +89,38 @@ public final class KafkaAccess implements AutoCloseable {
         if (fullBusinessTopic != null) {
             var resource = new ConfigResource(ConfigResource.Type.TOPIC, fullBusinessTopic);
             configsFuture = admin.describeConfigs(List.of(resource)).all();
-            offsetsFuture = admin.listOffsets(Map.of(
-                    new TopicPartition(fullBusinessTopic, 0), OffsetSpec.earliest(),
-                    new TopicPartition(fullBusinessTopic, 1), OffsetSpec.earliest())).all();
+            if (expectedPartitionCount > 0) {
+                offsetsFuture = admin.listOffsets(earliestSpecs(fullBusinessTopic, expectedPartitionCount)).all();
+            }
         }
-        return new PendingIdentity(fullBusinessTopic, topicsFuture, clusterFuture, configsFuture, offsetsFuture);
+        return new PendingIdentity(fullBusinessTopic, expectedPartitionCount, topicsFuture, clusterFuture,
+                configsFuture, offsetsFuture);
+    }
+
+    private static Map<TopicPartition, OffsetSpec> earliestSpecs(String topic, int partitionCount) {
+        var specs = new HashMap<TopicPartition, OffsetSpec>(partitionCount);
+        for (int partition = 0; partition < partitionCount; partition++) {
+            specs.put(new TopicPartition(topic, partition), OffsetSpec.earliest());
+        }
+        return specs;
     }
 
     public final class PendingIdentity {
         private final String fullBusinessTopic;
+        private final int expectedPartitionCount;
         private final KafkaFuture<Map<String, TopicDescription>> topicsFuture;
         private final KafkaFuture<String> clusterFuture;
         private final KafkaFuture<Map<ConfigResource, Config>> configsFuture;
         private final KafkaFuture<Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo>> offsetsFuture;
 
         private PendingIdentity(String fullBusinessTopic,
+                                int expectedPartitionCount,
                                 KafkaFuture<Map<String, TopicDescription>> topicsFuture,
                                 KafkaFuture<String> clusterFuture,
                                 KafkaFuture<Map<ConfigResource, Config>> configsFuture,
                                 KafkaFuture<Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo>> offsetsFuture) {
             this.fullBusinessTopic = fullBusinessTopic;
+            this.expectedPartitionCount = expectedPartitionCount;
             this.topicsFuture = topicsFuture;
             this.clusterFuture = clusterFuture;
             this.configsFuture = configsFuture;
@@ -102,26 +128,46 @@ public final class KafkaAccess implements AutoCloseable {
         }
 
         public LogIdentity finish(long deadline) {
-            var descriptions = await(topicsFuture, deadline);
-            if (descriptions.size() != 1) {
+            return finishTopic(deadline).identity();
+        }
+
+        public TopicIdentity finishTopic(long deadline) {
+            var all = finishAllTopics(deadline);
+            if (all.size() != 1) {
                 throw new IllegalStateException("expected single topic identity");
             }
-            var entry = descriptions.entrySet().iterator().next();
-            return finish(entry.getKey(), deadline);
+            return all.values().iterator().next();
         }
 
         public Map<String, LogIdentity> finishAll(long deadline) {
+            var topics = finishAllTopics(deadline);
+            var result = new HashMap<String, LogIdentity>(topics.size());
+            topics.forEach((name, value) -> result.put(name, value.identity()));
+            return result;
+        }
+
+        public Map<String, TopicIdentity> finishAllTopics(long deadline) {
             var descriptions = await(topicsFuture, deadline);
             String clusterId = await(clusterFuture, deadline);
-            var result = new HashMap<String, LogIdentity>();
+            var result = new HashMap<String, TopicIdentity>();
             for (var entry : descriptions.entrySet()) {
-                result.put(entry.getKey(), validateDescription(clusterId, entry.getValue()));
+                var topicIdentity = validateDescription(clusterId, entry.getValue());
+                if (expectedPartitionCount > 0 && topicIdentity.partitionCount() != expectedPartitionCount) {
+                    throw new IllegalArgumentException(
+                            "unexpected partition count for " + entry.getKey() + ": expected "
+                                    + expectedPartitionCount + " but found " + topicIdentity.partitionCount());
+                }
+                result.put(entry.getKey(), topicIdentity);
             }
             if (fullBusinessTopic != null) {
                 var resource = new ConfigResource(ConfigResource.Type.TOPIC, fullBusinessTopic);
                 verifyConfig(fullBusinessTopic, await(configsFuture, deadline).get(resource),
                         Map.of("cleanup.policy", "delete", "retention.ms", "-1", "retention.bytes", "-1"));
-                var beginnings = await(offsetsFuture, deadline);
+                var businessOffsetsFuture = offsetsFuture != null
+                        ? offsetsFuture
+                        : admin.listOffsets(earliestSpecs(fullBusinessTopic,
+                                result.get(fullBusinessTopic).partitionCount())).all();
+                var beginnings = await(businessOffsetsFuture, deadline);
                 if (beginnings.values().stream().anyMatch(offset -> offset.offset() != 0)) {
                     throw new IllegalStateException("business log beginning changed; full retained history required");
                 }
@@ -134,25 +180,33 @@ public final class KafkaAccess implements AutoCloseable {
         }
     }
 
-    private static LogIdentity validateDescription(String clusterId, TopicDescription value) {
+    private static TopicIdentity validateDescription(String clusterId, TopicDescription value) {
         if (value.topicId().equals(Uuid.ZERO_UUID) || value.partitions().stream()
                 .anyMatch(p -> p.leader() == null || p.leader().id() < 0)) {
             throw new org.apache.kafka.common.errors.TimeoutException("topic identity/leader not ready");
         }
-        if (value.partitions().size() != EventConstraints.PARTITION_COUNT
+        int partitionCount = value.partitions().size();
+        if (!EventConstraints.isValidPartitionCount(partitionCount)
                 || value.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
-            throw new IllegalArgumentException("expected native topic ID and two RF1 partitions");
+            throw new IllegalArgumentException(
+                    "expected native topic ID and an even number (2.."
+                            + EventConstraints.MAX_PARTITION_COUNT + ") of RF=1 partitions");
         }
-        return new LogIdentity(clusterId, value.topicId().toString());
+        return new TopicIdentity(new LogIdentity(clusterId, value.topicId().toString()), partitionCount);
     }
 
     public void confirmationTopic(ReplicationConfig config, long deadline) {
+        confirmationTopic(config, EventConstraints.DEFAULT_PARTITION_COUNT, deadline);
+    }
+
+    public void confirmationTopic(ReplicationConfig config, int partitionCount, long deadline) {
+        EventConstraints.validatePartitionCount(partitionCount);
         var values = Map.of("cleanup.policy", "delete", "retention.ms", "3600000", "retention.bytes", "-1");
         try {
-            await(admin.createTopics(List.of(new NewTopic(config.confirmationTopic(), EventConstraints.PARTITION_COUNT, (short) 1)
+            await(admin.createTopics(List.of(new NewTopic(config.confirmationTopic(), partitionCount, (short) 1)
                     .configs(values))).all(), deadline);
         } catch (TopicExistsException exists) { }
-        identity(config.confirmationTopic(), deadline, false);
+        beginIdentity(config.confirmationTopic(), false, partitionCount).finishTopic(deadline);
         requireConfig(config.confirmationTopic(), values, deadline);
     }
 

@@ -44,9 +44,12 @@ public final class ProxyKafkaPair implements AutoCloseable {
     public Map<String, Object> aProxied() { return Map.of("bootstrap.servers", proxy.getHost() + ":" + proxy.getMappedPort(8666)); }
     public Map<String, Object> bProxied() { return Map.of("bootstrap.servers", proxy.getHost() + ":" + proxy.getMappedPort(8667)); }
     public void createTopic(String topic) throws Exception {
+        createTopic(topic, 2);
+    }
+    public void createTopic(String topic, int partitions) throws Exception {
         for (var properties : List.of(aDirect(), bDirect())) {
             try (var admin = Admin.create(properties)) {
-                admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1).configs(Map.of(
+                admin.createTopics(List.of(new NewTopic(topic, partitions, (short) 1).configs(Map.of(
                         "retention.ms", "-1", "retention.bytes", "-1", "cleanup.policy", "delete"))))
                         .all().get(10, java.util.concurrent.TimeUnit.SECONDS);
             }

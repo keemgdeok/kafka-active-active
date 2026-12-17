@@ -30,12 +30,18 @@ public final class KafkaPair implements AutoCloseable {
     public Map<String, Object> aProperties() { return Map.of("bootstrap.servers", a.getBootstrapServers()); }
     public Map<String, Object> bProperties() { return Map.of("bootstrap.servers", b.getBootstrapServers()); }
     public void createTopic(String topic) throws Exception {
+        createTopic(topic, 2);
+    }
+    public void createTopic(String topic, int partitions) throws Exception {
         for (var properties : List.of(aProperties(), bProperties())) {
-            try (Admin admin = Admin.create(properties)) {
-                admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1).configs(Map.of(
-                        "retention.ms", "-1", "retention.bytes", "-1", "cleanup.policy", "delete"))))
-                        .all().get(15, TimeUnit.SECONDS);
-            }
+            createTopicOn(properties, topic, partitions);
+        }
+    }
+    public static void createTopicOn(Map<String, Object> properties, String topic, int partitions) throws Exception {
+        try (Admin admin = Admin.create(properties)) {
+            admin.createTopics(List.of(new NewTopic(topic, partitions, (short) 1).configs(Map.of(
+                    "retention.ms", "-1", "retention.bytes", "-1", "cleanup.policy", "delete"))))
+                    .all().get(15, TimeUnit.SECONDS);
         }
     }
     @Override public void close() throws IOException {

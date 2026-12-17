@@ -27,6 +27,21 @@ class EventTest {
     }
 
     @Test
+    void evenPartitionCountsPreserveClusterParityAndRejectInvalidCounts() {
+        for (int count : new int[] {2, 4, 6, 8, 16, 256}) {
+            for (int i = 0; i < 64; i++) {
+                var event = new Event("id-" + i, "key-" + i, new byte[] {1});
+                int p = event.partition(count);
+                assertEquals(event.partition(), p % 2, "preferred cluster parity must be invariant across 2K");
+            }
+        }
+        var sample = new Event("id", "kafka", new byte[0]);
+        for (int invalid : new int[] {-2, 0, 1, 3, 5, 255, 258}) {
+            assertThrows(IllegalArgumentException.class, () -> sample.partition(invalid));
+        }
+    }
+
+    @Test
     void rejectsInvalidIdentityAndUnboundedConfiguration() {
         assertThrows(IllegalArgumentException.class, () -> new Event("", "key", new byte[0]));
         assertThrows(IllegalArgumentException.class, () -> new Event("id", " ", new byte[0]));
