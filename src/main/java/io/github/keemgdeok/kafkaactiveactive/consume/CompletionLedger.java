@@ -418,13 +418,83 @@ final class CompletionLedger implements AutoCloseable {
         return topic.topicId().toString();
     }
 
+    Map<Integer, Long> safeResumeOffsets(Snapshot boundary, RepairReport.LogBoundary targetDataBoundary) {
+        if (settings.dedupWindow() == null) {
+            return computeResumeOffsets(partitionCount, false, "", targetDataBoundary, Map.of());
+        }
+        String expectedMetadata = "kaa-ledger=" + boundary.topicId() + ";input=" + targetDataBoundary.topicId();
+        Map<Integer, OffsetAndMetadata> existing = new java.util.HashMap<>();
+        try {
+            var groupOffsets = await(admin.listConsumerGroupOffsets(settings.groupId()).partitionsToOffsetAndMetadata());
+            for (int partition = 0; partition < partitionCount; partition++) {
+                var offset = groupOffsets.get(new TopicPartition(settings.topic(), partition));
+                if (offset != null) { existing.put(partition, offset); }
+            }
+        } catch (IllegalStateException failure) {
+            if (!(rootCause(failure) instanceof org.apache.kafka.common.errors.GroupIdNotFoundException)) {
+                throw failure;
+            }
+        }
+        return computeResumeOffsets(partitionCount, true, expectedMetadata, targetDataBoundary, existing);
+    }
+
+    static Map<Integer, Long> computeResumeOffsets(int partitionCount, boolean finiteWindow,
+                                                   String expectedMetadata,
+                                                   RepairReport.LogBoundary targetDataBoundary,
+                                                   Map<Integer, OffsetAndMetadata> existingOffsets) {
+        var result = new java.util.HashMap<Integer, Long>(partitionCount);
+        if (!finiteWindow) {
+            for (int partition = 0; partition < partitionCount; partition++) {
+                result.put(partition, 0L);
+            }
+            return Map.copyOf(result);
+        }
+        if (targetDataBoundary.partitions().size() != partitionCount) {
+            throw new IllegalStateException("target business log partition count mismatch");
+        }
+        for (int partition = 0; partition < partitionCount; partition++) {
+            var partBoundary = targetDataBoundary.partitions().get(partition);
+            if (partBoundary == null) {
+                throw new IllegalStateException("missing target boundary for partition " + partition);
+            }
+            long beginning = partBoundary.beginning();
+            long end = partBoundary.end();
+            if (beginning < 0 || end < beginning) {
+                throw new IllegalStateException("invalid target boundary on partition " + partition);
+            }
+            long resume = beginning;
+            var committed = existingOffsets.get(partition);
+            if (committed != null && expectedMetadata.equals(committed.metadata())) {
+                if (committed.offset() < 0 || committed.offset() > end) {
+                    throw new IllegalStateException(
+                            "target committed offset out of retained range on partition " + partition);
+                }
+                resume = Math.max(beginning, committed.offset());
+            }
+            result.put(partition, resume);
+        }
+        return Map.copyOf(result);
+    }
+
     void resetInputOffsets(Snapshot boundary) {
+        var zeros = new java.util.HashMap<Integer, Long>(partitionCount);
+        for (int partition = 0; partition < partitionCount; partition++) {
+            zeros.put(partition, 0L);
+        }
+        positionInputOffsets(boundary, zeros);
+    }
+
+    void positionInputOffsets(Snapshot boundary, Map<Integer, Long> targetOffsets) {
         requireGroupStopped();
         verify(boundary);
         String metadata = "kaa-ledger=" + boundary.topicId() + ";input=" + businessTopicId();
         var offsets = new java.util.HashMap<TopicPartition, OffsetAndMetadata>(partitionCount);
         for (int partition = 0; partition < partitionCount; partition++) {
-            offsets.put(new TopicPartition(settings.topic(), partition), new OffsetAndMetadata(0, metadata));
+            Long resume = targetOffsets.get(partition);
+            if (resume == null || resume < 0) {
+                throw new IllegalStateException("missing or negative target resume offset for partition " + partition);
+            }
+            offsets.put(new TopicPartition(settings.topic(), partition), new OffsetAndMetadata(resume, metadata));
         }
         await(admin.alterConsumerGroupOffsets(settings.groupId(), offsets).all());
     }

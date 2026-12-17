@@ -60,7 +60,7 @@ var resultStage = publisher.send(new Event(eventId, key, payloadBytes));
 |---|---|
 | 접속 설정 | A/B별 `bootstrap.servers` 맵과 인증 설정 |
 | 이벤트 토픽 | 양쪽에 같은 이름과 동일한 짝수 파티션 수(`2..256`, 예: 2 또는 4)로 만든 새 SDK 전용 토픽, 복제 계수 1, offset 0부터 이력 보존 |
-| 보존 설정 | `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1` |
+| 보존 설정 | 기본(`RetentionMode.INFINITE`): `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1`. 선택적 유한 보존(`RetentionMode.FINITE_WINDOW` + `ConsumerSettings.withDedupWindow(Duration)`): `cleanup.policy=delete`, `retention.ms > 0`, `retention.bytes=-1` 및 `dedupWindow >= retention.ms + clockSkewBuffer` |
 | 이벤트 크기 | `maxEventBytes` 기본값은 UTF-8 이벤트 ID, UTF-8 key, payload를 합해 900,000바이트다. 발행·복제·소비·복구에 같은 값을 사용한다. |
 
 SDK 헤더가 없거나 복제 크기 한도를 초과한 레코드가 있으면 그 레코드를 읽는 쪽의 복제가 멈출 수 있다. 이벤트·내부 토픽, 소비 그룹 offset, transactional ID에 접근할 권한이 필요하다. [Compose 설정](infra/compose.yaml)
@@ -198,7 +198,7 @@ docker compose -f infra/compose.yaml down
 
 수동 전환 시 기존 Consumer를 모두 종료하고 중지 상태를 유지한다. 양쪽 Kafka에 접근할 수 있을 때 `GroupTransition.prepare()`로 데이터와 완료 이력을 복구한 뒤 `startTarget()`을 호출한다. Offset은 각 Kafka에서 따로 관리한다. 전환 대상은 복구한 완료 이력으로 이미 처리한 이벤트를 건너뛴다. [전환 예제](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
-전환 준비 중 데이터 복구는 양쪽 이벤트 로그를 offset 0부터 캡처한 경계까지 스캔한다. 제한 시간은 5분이며, 인덱스 한도는 고유 이벤트 ID 100만 개와 추정 크기 256 MiB 중 먼저 도달하는 값이다. 데이터 복구가 한도를 넘으면 준비가 실패하고 대상 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+기본 무한 보존 모드에서는 전환 준비 중 데이터 복구가 양쪽 이벤트 로그를 offset 0부터 캡처한 경계까지 스캔하고 대상 오프셋을 0으로 재설정한다. 선택적 유한 보존 모드(`RetentionMode.FINITE_WINDOW` / `ConsumerSettings.withDedupWindow(Duration)`)에서는 `RepairService`가 세대별 수렴 워터마크(`__kaa_repair_watermark_<hash>`)로 증분 스캔하고, `CompletionReplicator`가 `dedupWindow`가 지난 `v2` 마커를 tombstone으로 만료시키며, `GroupTransition`은 offset 0 대신 파티션별 유한 재개 오프셋(`>= targetBeginningOffset`)에서 대상 Consumer를 시작한다. 복구 제한 시간은 5분이며 스캔 윈도우당 인덱스 한도는 고유 이벤트 ID 100만 개와 추정 크기 256 MiB 중 먼저 도달하는 값이다. 한도를 넘거나 미검증 보존 삭제가 감지되면 준비가 fail-closed로 실패하고 대상 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
 [발행 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [소비 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (유한 보존 설계)](adr/0001-finite-retention-and-completion-lifecycle.md) · [Dual-Host 검증 런북](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [빌드 작업](build.gradle.kts)
 

@@ -17,7 +17,9 @@ import io.github.keemgdeok.kafkaactiveactive.repair.RepairService;
  * {@link #prepare()}. Preparation verifies process shutdown via the supplied probe, checks that the
  * group is empty on both clusters, runs bounded data repair and completion-history reconciliation,
  * and returns a single-use {@link Prepared} handle whose {@link Prepared#startTarget()} re-verifies
- * log boundaries, resets target input offsets to 0, and opens the target {@link ActiveKafkaConsumer}.
+ * log boundaries, positions target input offsets (offset 0 in default infinite-history mode, or
+ * bounded per-partition resume offsets in finite-retention mode), and opens the target
+ * {@link ActiveKafkaConsumer}.
  */
 public final class GroupTransition {
     private final ConsumerSettings settings;
@@ -53,7 +55,8 @@ public final class GroupTransition {
         RepairReport data;
         var defaults = RepairConfig.defaults(settings.topic());
         var repairSettings = new RepairConfig(defaults.topic(), defaults.runTimeout(), defaults.interval(),
-                defaults.maxIndexEntries(), defaults.maxIndexBytes(), settings.maxEventBytes());
+                defaults.maxIndexEntries(), defaults.maxIndexBytes(), settings.maxEventBytes(),
+                settings.retentionMode());
         try (var repair = new RepairService(repairSettings, sourceProperties, targetProperties, metrics)) {
             data = repair.runOnce();
         }
@@ -71,7 +74,8 @@ public final class GroupTransition {
                     || !completions.topicIdB().equals(targetBoundary.topicId())) {
                 throw new IllegalStateException("log identities changed during transition preparation");
             }
-            return new Prepared(data, completions, sourceBoundary, targetBoundary);
+            var targetResumeOffsets = target.safeResumeOffsets(targetBoundary, data.clusterB());
+            return new Prepared(data, completions, sourceBoundary, targetBoundary, targetResumeOffsets);
         }
     }
 
@@ -91,16 +95,20 @@ public final class GroupTransition {
         private final CompletionReplicator.Report completions;
         private final CompletionLedger.Snapshot sourceBoundary;
         private final CompletionLedger.Snapshot targetBoundary;
+        private final Map<Integer, Long> targetResumeOffsets;
         private boolean used;
         private Prepared(RepairReport data, CompletionReplicator.Report completions,
-                         CompletionLedger.Snapshot sourceBoundary, CompletionLedger.Snapshot targetBoundary) {
+                         CompletionLedger.Snapshot sourceBoundary, CompletionLedger.Snapshot targetBoundary,
+                         Map<Integer, Long> targetResumeOffsets) {
             this.data = data;
             this.completions = completions;
             this.sourceBoundary = sourceBoundary;
             this.targetBoundary = targetBoundary;
+            this.targetResumeOffsets = Map.copyOf(targetResumeOffsets);
         }
         public RepairReport dataReport() { return data; }
         public CompletionReplicator.Report completionReport() { return completions; }
+        public Map<Integer, Long> targetResumeOffsets() { return targetResumeOffsets; }
 
         public synchronized ActiveKafkaConsumer startTarget() {
             if (used) { throw new IllegalStateException("transition preparation was already used"); }
@@ -116,10 +124,11 @@ public final class GroupTransition {
                 if (!source.snapshot().end().equals(sourceBoundary.end())
                         || !target.snapshot().end().equals(targetBoundary.end())
                         || !source.businessTopicId().equals(data.clusterA().topicId())
-                        || !target.businessTopicId().equals(data.clusterB().topicId())) {
+                        || !target.businessTopicId().equals(data.clusterB().topicId())
+                        || !target.safeResumeOffsets(targetBoundary, data.clusterB()).equals(targetResumeOffsets)) {
                     throw new IllegalStateException("prepared completion/data boundary changed; prepare again");
                 }
-                target.resetInputOffsets(targetBoundary);
+                target.positionInputOffsets(targetBoundary, targetResumeOffsets);
             }
             requireProcessStop();
             return new ActiveKafkaConsumer(settings, targetProperties, sourceProperties, metrics);
