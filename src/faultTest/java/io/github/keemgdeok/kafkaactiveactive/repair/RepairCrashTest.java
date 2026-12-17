@@ -10,6 +10,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
+import io.github.keemgdeok.kafkaactiveactive.publish.Event;
+import io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode;
 import io.github.keemgdeok.kafkaactiveactive.support.CrashProcess;
 import io.github.keemgdeok.kafkaactiveactive.support.FaultSeeds;
 import io.github.keemgdeok.kafkaactiveactive.support.KafkaPair;
@@ -17,7 +19,11 @@ import io.github.keemgdeok.kafkaactiveactive.verification.EventAudit;
 import io.github.keemgdeok.kafkaactiveactive.verification.EventDataset;
 import io.github.keemgdeok.kafkaactiveactive.verification.JsonlEvidence;
 
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -62,6 +68,57 @@ class RepairCrashTest {
             assertEquals(events.size(), b.physicalRecords());
             evidence.record("verified", Map.of("seed", seed, "unique_events", events.size(), "physical_records_a", a.physicalRecords(),
                     "physical_records_b", b.physicalRecords(), "missing", 0, "payload_conflicts", 0, "repeated_repair_growth", 0));
+        }
+    }
+
+    @ParameterizedTest(name = "seed={0} finite-retention crash mid-watermark") @MethodSource("seeds")
+    void finiteRetentionCrashAfterWatermarkARecoversCleanlyAndAllowsPrefixDeletion(int seed) throws Exception {
+        String topic = "finite-repair-crash-" + UUID.randomUUID();
+        for (var props : List.of(KAFKA.aProperties(), KAFKA.bProperties())) {
+            try (Admin admin = Admin.create(props)) {
+                admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1).configs(Map.of(
+                        "cleanup.policy", "delete", "retention.ms", "3600000", "retention.bytes", "-1"))))
+                        .all().get(15, TimeUnit.SECONDS);
+            }
+        }
+        var events = EventDataset.generate(6, seed, false);
+        var props = new java.util.HashMap<String, Object>(KAFKA.aProperties());
+        props.put("key.serializer", ByteArraySerializer.class.getName());
+        props.put("value.serializer", ByteArraySerializer.class.getName());
+        props.put("acks", "all");
+        try (var producer = new KafkaProducer<byte[], byte[]>(props)) {
+            for (var event : events) {
+                producer.send(EventCodec.raw(topic, event, UUID.randomUUID())).get(10, TimeUnit.SECONDS);
+            }
+        }
+        // Crash right after Cluster A watermark is written, before Cluster B watermark is written.
+        CrashProcess.run(RepairCrashChild.class.getName(), "finite-wm-" + seed,
+                topic, KAFKA.a.getBootstrapServers(), KAFKA.b.getBootstrapServers(), "FINITE_AFTER_WATERMARK_A");
+
+        var finiteConfig = RepairConfig.defaults(topic).withRetentionMode(RetentionMode.FINITE_WINDOW);
+        RepairReport converged;
+        try (var repair = new RepairService(finiteConfig, KAFKA.aProperties(), KAFKA.bProperties())) {
+            // Recovery run sees all copies already present on B, writes watermarks to both A and B.
+            converged = repair.runOnce();
+            assertEquals(0L, converged.copiedToA() + converged.copiedToB());
+        }
+        // Delete converged prefix on A (beginningOffset > 0), append one fresh event, and verify incremental repair.
+        var deletions = new java.util.HashMap<TopicPartition, RecordsToDelete>();
+        converged.clusterA().partitions().forEach((p, b) -> deletions.put(new TopicPartition(topic, p), RecordsToDelete.beforeOffset(b.end())));
+        try (Admin admin = Admin.create(KAFKA.aProperties())) {
+            admin.deleteRecords(deletions).all().get(15, TimeUnit.SECONDS);
+        }
+        var fresh = new Event("fresh-after-wm-crash-" + seed, "kafka", new byte[] {7, 8, 9});
+        try (var producer = new KafkaProducer<byte[], byte[]>(props)) {
+            producer.send(EventCodec.raw(topic, fresh, UUID.randomUUID())).get(10, TimeUnit.SECONDS);
+        }
+        try (var repair = new RepairService(finiteConfig, KAFKA.aProperties(), KAFKA.bProperties())) {
+            var next = repair.runOnce();
+            assertEquals(1, next.uniqueEvents());
+            assertEquals(0L, next.copiedToA());
+            assertEquals(1L, next.copiedToB());
+            var repeated = repair.runOnce();
+            assertEquals(0L, repeated.copiedToA() + repeated.copiedToB());
         }
     }
 }

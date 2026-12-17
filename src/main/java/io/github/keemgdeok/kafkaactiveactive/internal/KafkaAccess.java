@@ -25,6 +25,7 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import io.github.keemgdeok.kafkaactiveactive.replication.LogIdentity;
 import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationConfig;
+import io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode;
 
 public final class KafkaAccess implements AutoCloseable {
     public static final int FETCH_MAX_BYTES = 16 * 1024 * 1024;
@@ -66,19 +67,32 @@ public final class KafkaAccess implements AutoCloseable {
     }
 
     public PendingIdentity beginIdentity(String topic, boolean fullBusinessChecks) {
-        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null, 0);
+        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null, 0, RetentionMode.INFINITE);
     }
 
     public PendingIdentity beginIdentity(String topic, boolean fullBusinessChecks, int expectedPartitionCount) {
-        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null, expectedPartitionCount);
+        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null,
+                expectedPartitionCount, RetentionMode.INFINITE);
+    }
+
+    public PendingIdentity beginIdentity(String topic, boolean fullBusinessChecks, int expectedPartitionCount,
+                                         RetentionMode retentionMode) {
+        return beginIdentities(List.of(topic), fullBusinessChecks ? topic : null,
+                expectedPartitionCount, retentionMode);
     }
 
     public PendingIdentity beginIdentities(Collection<String> topics, String fullBusinessTopic) {
-        return beginIdentities(topics, fullBusinessTopic, 0);
+        return beginIdentities(topics, fullBusinessTopic, 0, RetentionMode.INFINITE);
     }
 
     public PendingIdentity beginIdentities(Collection<String> topics, String fullBusinessTopic,
                                            int expectedPartitionCount) {
+        return beginIdentities(topics, fullBusinessTopic, expectedPartitionCount, RetentionMode.INFINITE);
+    }
+
+    public PendingIdentity beginIdentities(Collection<String> topics, String fullBusinessTopic,
+                                           int expectedPartitionCount, RetentionMode retentionMode) {
+        Objects.requireNonNull(retentionMode, "retentionMode");
         if (expectedPartitionCount != 0) {
             EventConstraints.validatePartitionCount(expectedPartitionCount);
         }
@@ -89,12 +103,12 @@ public final class KafkaAccess implements AutoCloseable {
         if (fullBusinessTopic != null) {
             var resource = new ConfigResource(ConfigResource.Type.TOPIC, fullBusinessTopic);
             configsFuture = admin.describeConfigs(List.of(resource)).all();
-            if (expectedPartitionCount > 0) {
+            if (expectedPartitionCount > 0 && retentionMode == RetentionMode.INFINITE) {
                 offsetsFuture = admin.listOffsets(earliestSpecs(fullBusinessTopic, expectedPartitionCount)).all();
             }
         }
-        return new PendingIdentity(fullBusinessTopic, expectedPartitionCount, topicsFuture, clusterFuture,
-                configsFuture, offsetsFuture);
+        return new PendingIdentity(fullBusinessTopic, expectedPartitionCount, retentionMode,
+                topicsFuture, clusterFuture, configsFuture, offsetsFuture);
     }
 
     private static Map<TopicPartition, OffsetSpec> earliestSpecs(String topic, int partitionCount) {
@@ -108,6 +122,7 @@ public final class KafkaAccess implements AutoCloseable {
     public final class PendingIdentity {
         private final String fullBusinessTopic;
         private final int expectedPartitionCount;
+        private final RetentionMode retentionMode;
         private final KafkaFuture<Map<String, TopicDescription>> topicsFuture;
         private final KafkaFuture<String> clusterFuture;
         private final KafkaFuture<Map<ConfigResource, Config>> configsFuture;
@@ -115,12 +130,14 @@ public final class KafkaAccess implements AutoCloseable {
 
         private PendingIdentity(String fullBusinessTopic,
                                 int expectedPartitionCount,
+                                RetentionMode retentionMode,
                                 KafkaFuture<Map<String, TopicDescription>> topicsFuture,
                                 KafkaFuture<String> clusterFuture,
                                 KafkaFuture<Map<ConfigResource, Config>> configsFuture,
                                 KafkaFuture<Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo>> offsetsFuture) {
             this.fullBusinessTopic = fullBusinessTopic;
             this.expectedPartitionCount = expectedPartitionCount;
+            this.retentionMode = retentionMode;
             this.topicsFuture = topicsFuture;
             this.clusterFuture = clusterFuture;
             this.configsFuture = configsFuture;
@@ -161,15 +178,17 @@ public final class KafkaAccess implements AutoCloseable {
             }
             if (fullBusinessTopic != null) {
                 var resource = new ConfigResource(ConfigResource.Type.TOPIC, fullBusinessTopic);
-                verifyConfig(fullBusinessTopic, await(configsFuture, deadline).get(resource),
-                        Map.of("cleanup.policy", "delete", "retention.ms", "-1", "retention.bytes", "-1"));
-                var businessOffsetsFuture = offsetsFuture != null
-                        ? offsetsFuture
-                        : admin.listOffsets(earliestSpecs(fullBusinessTopic,
-                                result.get(fullBusinessTopic).partitionCount())).all();
-                var beginnings = await(businessOffsetsFuture, deadline);
-                if (beginnings.values().stream().anyMatch(offset -> offset.offset() != 0)) {
-                    throw new IllegalStateException("business log beginning changed; full retained history required");
+                Config actualConfig = await(configsFuture, deadline).get(resource);
+                verifyBusinessRetentionConfig(fullBusinessTopic, actualConfig, retentionMode);
+                if (retentionMode == RetentionMode.INFINITE) {
+                    var businessOffsetsFuture = offsetsFuture != null
+                            ? offsetsFuture
+                            : admin.listOffsets(earliestSpecs(fullBusinessTopic,
+                                    result.get(fullBusinessTopic).partitionCount())).all();
+                    var beginnings = await(businessOffsetsFuture, deadline);
+                    if (beginnings.values().stream().anyMatch(offset -> offset.offset() != 0)) {
+                        throw new IllegalStateException("business log beginning changed; full retained history required");
+                    }
                 }
             }
             return result;
@@ -213,6 +232,27 @@ public final class KafkaAccess implements AutoCloseable {
     private void requireConfig(String topic, Map<String, String> expected, long deadline) {
         var resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
         verifyConfig(topic, await(admin.describeConfigs(List.of(resource)).all(), deadline).get(resource), expected);
+    }
+
+    public static long verifyBusinessRetentionConfig(String topic, Config actual, RetentionMode retentionMode) {
+        verifyConfig(topic, actual, Map.of("cleanup.policy", "delete", "retention.bytes", "-1"));
+        String retentionMsRaw = actual.get("retention.ms").value();
+        if (retentionMode == RetentionMode.INFINITE) {
+            if (!"-1".equals(retentionMsRaw)) {
+                throw new IllegalArgumentException(topic + " requires retention.ms=-1");
+            }
+            return -1L;
+        }
+        long retentionMs;
+        try {
+            retentionMs = Long.parseLong(retentionMsRaw);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException(topic + " requires positive retention.ms for FINITE_WINDOW mode", invalid);
+        }
+        if (retentionMs <= 0) {
+            throw new IllegalArgumentException(topic + " requires positive retention.ms for FINITE_WINDOW mode: " + retentionMsRaw);
+        }
+        return retentionMs;
     }
 
     private static void verifyConfig(String topic, Config actual, Map<String, String> expected) {

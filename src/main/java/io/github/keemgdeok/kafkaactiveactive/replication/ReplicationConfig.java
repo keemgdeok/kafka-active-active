@@ -9,11 +9,16 @@ import java.util.Objects;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 
 public record ReplicationConfig(String topic, Duration operationTimeout, int maxBatchRecords,
-                                int maxEventBytes, Duration closeTimeout) {
+                                int maxEventBytes, Duration closeTimeout, RetentionMode retentionMode) {
+    public ReplicationConfig(String topic, Duration operationTimeout, int maxBatchRecords,
+                             int maxEventBytes, Duration closeTimeout) {
+        this(topic, operationTimeout, maxBatchRecords, maxEventBytes, closeTimeout, RetentionMode.INFINITE);
+    }
     public ReplicationConfig {
         EventConstraints.validate(topic, maxEventBytes);
         Objects.requireNonNull(operationTimeout, "operationTimeout");
         Objects.requireNonNull(closeTimeout, "closeTimeout");
+        Objects.requireNonNull(retentionMode, "retentionMode");
         if (closeTimeout.toMillis() < 1 || closeTimeout.compareTo(Duration.ofMinutes(5)) > 0) {
             throw new IllegalArgumentException("closeTimeout must be between 1ms and 5min");
         }
@@ -25,7 +30,10 @@ public record ReplicationConfig(String topic, Duration operationTimeout, int max
     }
     public static ReplicationConfig defaults(String topic) {
         return new ReplicationConfig(topic, Duration.ofSeconds(5), 100, EventConstraints.DEFAULT_MAX_EVENT_BYTES,
-                Duration.ofSeconds(5));
+                Duration.ofSeconds(5), RetentionMode.INFINITE);
+    }
+    public ReplicationConfig withRetentionMode(RetentionMode mode) {
+        return new ReplicationConfig(topic, operationTimeout, maxBatchRecords, maxEventBytes, closeTimeout, mode);
     }
     public String confirmationTopic() { return "__kaa_replication_ack_" + digest(topic); }
     public String groupId(LogIdentity source, LogIdentity target) {

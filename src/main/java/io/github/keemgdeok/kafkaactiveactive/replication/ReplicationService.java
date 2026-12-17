@@ -149,8 +149,8 @@ public final class ReplicationService implements AutoCloseable {
                     try (var source = new KafkaAccess(sourceProperties, config.operationTimeout());
                          var target = new KafkaAccess(targetProperties, config.operationTimeout())) {
                         long end = deadline(config.operationTimeout());
-                        var pendingSource = source.beginIdentity(config.topic(), true);
-                        var pendingTarget = target.beginIdentity(config.topic(), true);
+                        var pendingSource = source.beginIdentity(config.topic(), true, 0, config.retentionMode());
+                        var pendingTarget = target.beginIdentity(config.topic(), true, 0, config.retentionMode());
                         var sourceTopic = pendingSource.finishTopic(end);
                         var targetTopic = pendingTarget.finishTopic(end);
                         if (sourceTopic.partitionCount() != targetTopic.partitionCount()) {
@@ -364,8 +364,10 @@ public final class ReplicationService implements AutoCloseable {
 
         private void requireSameLogIdentities(KafkaAccess source, KafkaAccess target, Session session,
                                               long end, boolean fullBusinessChecks) {
-            var pendingSource = source.beginIdentity(config.topic(), fullBusinessChecks, session.partitionCount);
-            var pendingTarget = target.beginIdentity(config.topic(), fullBusinessChecks, session.partitionCount);
+            var pendingSource = source.beginIdentity(config.topic(), fullBusinessChecks,
+                    session.partitionCount, config.retentionMode());
+            var pendingTarget = target.beginIdentity(config.topic(), fullBusinessChecks,
+                    session.partitionCount, config.retentionMode());
             if (!session.sourceId.equals(pendingSource.finish(end))
                     || !session.targetId.equals(pendingTarget.finish(end))) {
                 throw new GenerationChanged();
@@ -415,7 +417,11 @@ public final class ReplicationService implements AutoCloseable {
                             for (var partition : partitions) {
                                 OffsetAndMetadata offset = offsets.get(partition);
                                 long next = offset == null ? 0 : offset.offset();
-                                if (beginnings.get(partition) != 0 || next < 0 || next > ends.get(partition)) {
+                                long beginning = beginnings.get(partition);
+                                boolean beginningOutOfBounds = (config.retentionMode() == RetentionMode.INFINITE)
+                                        ? beginning != 0
+                                        : next < beginning;
+                                if (beginningOutOfBounds || next < 0 || next > ends.get(partition)) {
                                     throw new IllegalStateException("replication cursor outside retained log");
                                 }
                                 if (offset != null && next > 0 && offset.leaderEpoch().isEmpty()) {

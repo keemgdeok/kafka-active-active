@@ -26,6 +26,17 @@ interface RepairLog extends AutoCloseable {
         boundary.requireContinuation(capture());
     }
 
+    default void verify(RepairReport.LogBoundary boundary, Map<Integer, Long> verifiedStarts) {
+        boundary.requireContinuation(capture(), verifiedStarts);
+    }
+
+    default Map<Integer, RepairWatermark> readWatermarks(RepairReport.LogBoundary local,
+                                                         RepairReport.LogBoundary peer) {
+        return Map.of();
+    }
+
+    default void writeWatermarks(List<RepairWatermark> watermarks) {}
+
     @Override
     void close();
 

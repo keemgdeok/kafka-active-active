@@ -12,8 +12,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
+import io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.ListOffsetsOptions;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.CloseOptions;
@@ -24,6 +26,7 @@ import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.errors.TopicExistsException;
 
 final class KafkaRepairLog implements RepairLog {
     static final int SCAN_MAX_POLL_RECORDS = 2_000;
@@ -68,11 +71,10 @@ final class KafkaRepairLog implements RepairLog {
         }
         var resource = new ConfigResource(ConfigResource.Type.TOPIC, config.topic());
         var topicConfig = await(admin.describeConfigs(List.of(resource)).all()).get(resource);
-        if (!"-1".equals(topicConfig.get("retention.ms").value())
-                || !"-1".equals(topicConfig.get("retention.bytes").value())
-                || !"delete".equals(topicConfig.get("cleanup.policy").value())) {
-            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
-                    "repair requires cleanup.policy=delete and retention.ms/bytes=-1");
+        try {
+            KafkaAccess.verifyBusinessRetentionConfig(config.topic(), topicConfig, config.retentionMode());
+        } catch (IllegalArgumentException invalid) {
+            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY, invalid.getMessage(), invalid);
         }
         String clusterId = await(admin.describeCluster().clusterId());
         var topicPartitions = EventConstraints.topicPartitions(config.topic(), count);
@@ -87,12 +89,14 @@ final class KafkaRepairLog implements RepairLog {
         var ends = await(admin.listOffsets(latestSpecs, options).all());
         Map<Integer, RepairReport.PartitionBoundary> bounds = new HashMap<>(count);
         for (TopicPartition partition : topicPartitions) {
+            long beginOffset = beginning.get(partition).offset();
             var end = ends.get(partition);
-            if (beginning.get(partition).offset() != 0 || end.leaderEpoch().isEmpty()) {
+            if ((config.retentionMode() == RetentionMode.INFINITE && beginOffset != 0)
+                    || beginOffset < 0 || end.offset() < beginOffset || end.leaderEpoch().isEmpty()) {
                 throw new RepairException(RepairException.Reason.LOG_CHANGED,
                         "retained log beginning or leader epoch is unavailable");
             }
-            bounds.put(partition.partition(), new RepairReport.PartitionBoundary(0, end.offset(),
+            bounds.put(partition.partition(), new RepairReport.PartitionBoundary(beginOffset, end.offset(),
                     end.leaderEpoch().orElseThrow()));
         }
         partitionCount = count;
@@ -100,9 +104,120 @@ final class KafkaRepairLog implements RepairLog {
     }
 
     @Override
+    public Map<Integer, RepairWatermark> readWatermarks(RepairReport.LogBoundary local,
+                                                        RepairReport.LogBoundary peer) {
+        int count = local.partitions().size();
+        ensureWatermarkTopic(count);
+        var watermarkPartitions = EventConstraints.topicPartitions(config.watermarkTopic(), count);
+        consumer.assign(watermarkPartitions);
+        consumer.seekToBeginning(watermarkPartitions);
+        var ends = consumer.endOffsets(watermarkPartitions, deadline.operationTimeout());
+        var watermarks = new HashMap<Integer, RepairWatermark>(count);
+        while (true) {
+            deadline.remaining();
+            boolean complete = true;
+            for (TopicPartition partition : watermarkPartitions) {
+                if (consumer.position(partition, deadline.operationTimeout()) < ends.get(partition)) {
+                    complete = false;
+                    break;
+                }
+            }
+            if (complete) {
+                return Map.copyOf(watermarks);
+            }
+            Duration wait = deadline.operationTimeout();
+            if (wait.compareTo(Duration.ofMillis(200)) > 0) {
+                wait = Duration.ofMillis(200);
+            }
+            for (var record : consumer.poll(wait)) {
+                var tp = new TopicPartition(record.topic(), record.partition());
+                if (record.offset() >= ends.get(tp)) { continue; }
+                var decoded = RepairWatermark.decodeIfMatching(record, local, peer, count);
+                if (decoded != null) {
+                    watermarks.put(decoded.partition(), decoded);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void writeWatermarks(List<RepairWatermark> watermarks) {
+        if (watermarks.isEmpty()) { return; }
+        deadline.remaining();
+        var pending = new ArrayList<Future<RecordMetadata>>(watermarks.size());
+        for (var watermark : watermarks) {
+            deadline.remaining();
+            pending.add(producer.send(watermark.record(config.watermarkTopic())));
+        }
+        for (var future : pending) {
+            var ack = await(future);
+            if (!ack.hasOffset()) {
+                throw new RepairException(RepairException.Reason.CLIENT_FAILURE,
+                        "repair watermark append returned no offset");
+            }
+        }
+    }
+
+    private void ensureWatermarkTopic(int count) {
+        String topic = config.watermarkTopic();
+        Uuid createdId = null;
+        try {
+            var creation = admin.createTopics(List.of(new NewTopic(topic, count, (short) 1).configs(Map.of(
+                    "cleanup.policy", "compact", "retention.ms", "-1", "retention.bytes", "-1"))));
+            await(creation.all());
+            createdId = await(creation.topicId(topic));
+        } catch (RepairException failure) {
+            if (!isTopicExists(failure)) { throw failure; }
+        }
+        while (true) {
+            deadline.remaining();
+            try {
+                var desc = await(admin.describeTopics(List.of(topic)).allTopicNames()).get(topic);
+                if (desc.partitions().size() != count
+                        || desc.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
+                    throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
+                            "repair watermark topic must have " + count + " RF=1 partitions");
+                }
+                if ((createdId == null || createdId.equals(desc.topicId()))
+                        && desc.partitions().stream().allMatch(p -> p.leader() != null && p.leader().id() >= 0)) {
+                    break;
+                }
+            } catch (RepairException waiting) {
+                if (!isTransientTopicReadiness(waiting)) { throw waiting; }
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(Duration.ofMillis(20).toNanos());
+        }
+        var resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
+        var actual = await(admin.describeConfigs(List.of(resource)).all()).get(resource);
+        if (!"compact".equals(actual.get("cleanup.policy").value())
+                || !"-1".equals(actual.get("retention.ms").value())
+                || !"-1".equals(actual.get("retention.bytes").value())) {
+            throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
+                    "repair watermark topic requires cleanup.policy=compact and retention.ms/bytes=-1");
+        }
+    }
+
+    private static boolean isTopicExists(Throwable failure) {
+        for (Throwable current = failure; current != null; current = current.getCause()) {
+            if (current instanceof TopicExistsException) { return true; }
+        }
+        return false;
+    }
+
+    private static boolean isTransientTopicReadiness(Throwable failure) {
+        for (Throwable current = failure; current != null; current = current.getCause()) {
+            if (current instanceof org.apache.kafka.common.errors.UnknownTopicOrPartitionException
+                    || current instanceof org.apache.kafka.common.errors.LeaderNotAvailableException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
     public void scan(RepairReport.LogBoundary boundary, Map<Integer, Long> from,
                      Consumer<ConsumerRecord<byte[], byte[]>> visitor) {
-        verify(boundary);
+        verify(boundary, config.retentionMode() == RetentionMode.FINITE_WINDOW ? from : null);
         var topicPartitions = EventConstraints.topicPartitions(config.topic(), boundary.partitions().size());
         consumer.assign(topicPartitions);
         for (TopicPartition partition : topicPartitions) {

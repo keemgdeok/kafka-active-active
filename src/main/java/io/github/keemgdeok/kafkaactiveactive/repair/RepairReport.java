@@ -15,6 +15,10 @@ public record RepairReport(String runId, Instant startedAt, Instant completedAt,
         }
 
         void requireContinuation(LogBoundary current) {
+            requireContinuation(current, null);
+        }
+
+        void requireContinuation(LogBoundary current, Map<Integer, Long> verifiedStarts) {
             if (!clusterId.equals(current.clusterId) || !topicId.equals(current.topicId)
                     || !partitions.keySet().equals(current.partitions.keySet())) {
                 throw new RepairException(RepairException.Reason.LOG_CHANGED, "cluster or topic identity changed");
@@ -22,7 +26,11 @@ public record RepairReport(String runId, Instant startedAt, Instant completedAt,
             for (var entry : partitions.entrySet()) {
                 PartitionBoundary before = entry.getValue();
                 PartitionBoundary after = current.partitions.get(entry.getKey());
-                if (after.beginning() != before.beginning() || after.end() < before.end()
+                boolean beginningInvalid = (verifiedStarts == null)
+                        ? after.beginning() != before.beginning()
+                        : after.beginning() < before.beginning()
+                                || after.beginning() > verifiedStarts.getOrDefault(entry.getKey(), 0L);
+                if (beginningInvalid || after.end() < before.end()
                         || after.leaderEpoch() != before.leaderEpoch()) {
                     throw new RepairException(RepairException.Reason.LOG_CHANGED,
                             "log boundary or leader epoch changed for partition " + entry.getKey());

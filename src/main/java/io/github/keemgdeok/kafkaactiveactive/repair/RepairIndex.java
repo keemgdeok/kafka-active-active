@@ -4,6 +4,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
+import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
@@ -27,6 +28,7 @@ final class RepairIndex {
 
     void add(ConsumerRecord<byte[], byte[]> record, int side) {
         Value value = decode(record, config.maxEventBytes(), partitionCount);
+        boolean isOrigin = EventCodec.kind(record) != EventCodec.Kind.REPLICA;
         Entry entry = entries.get(value.id());
         if (entry == null) {
             long cost = 192L + 2L * value.id().length();
@@ -44,6 +46,9 @@ final class RepairIndex {
             }
         }
         entry.present[side] = true;
+        if (isOrigin) {
+            entry.origin[side] = true;
+        }
         records++;
     }
 
@@ -52,13 +57,23 @@ final class RepairIndex {
     }
 
     String missingIdOnOtherSide(ConsumerRecord<byte[], byte[]> record, int source) {
+        return missingIdOnOtherSide(record, source, 0L);
+    }
+
+    String missingIdOnOtherSide(ConsumerRecord<byte[], byte[]> record, int source, long targetWatermark) {
         Value value = decode(record, config.maxEventBytes(), partitionCount);
         Entry entry = entries.get(value.id());
         if (entry == null) {
             throw new RepairException(RepairException.Reason.LOG_CHANGED, "record was not in the captured index");
         }
         requireMatch(entry, value, record.partition());
-        return entry.present[source] && !entry.present[1 - source] ? value.id() : null;
+        if (!entry.present[source] || entry.present[1 - source]) {
+            return null;
+        }
+        if (targetWatermark > 0 && EventCodec.kind(record) == EventCodec.Kind.REPLICA) {
+            return null;
+        }
+        return value.id();
     }
 
     void copied(ConsumerRecord<byte[], byte[]> record, int target) {
@@ -76,8 +91,18 @@ final class RepairIndex {
     long records() { return records; }
 
     void requireFullyCopied() {
-        if (entries.values().stream().anyMatch(entry -> !entry.present[0] || !entry.present[1])) {
-            throw new RepairException(RepairException.Reason.LOG_CHANGED, "a captured event was not copied");
+        requireFullyCopied(null, null);
+    }
+
+    void requireFullyCopied(Map<Integer, Long> startA, Map<Integer, Long> startB) {
+        for (Entry entry : entries.values()) {
+            boolean needOnB = entry.present[0]
+                    && (startB == null || startB.getOrDefault(entry.partition, 0L) == 0L || entry.origin[0]);
+            boolean needOnA = entry.present[1]
+                    && (startA == null || startA.getOrDefault(entry.partition, 0L) == 0L || entry.origin[1]);
+            if ((needOnB && !entry.present[1]) || (needOnA && !entry.present[0])) {
+                throw new RepairException(RepairException.Reason.LOG_CHANGED, "a captured event was not copied");
+            }
         }
     }
 
@@ -107,6 +132,7 @@ final class RepairIndex {
         private final byte[] hash;
         private final int partition;
         private final boolean[] present = new boolean[2];
+        private final boolean[] origin = new boolean[2];
         private Entry(byte[] hash, int partition) {
             this.hash = hash;
             this.partition = partition;
