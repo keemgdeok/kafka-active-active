@@ -368,6 +368,92 @@ class RoutedKafkaPublisherTest {
             assertEquals(36, responses.stream().map(CompletableFuture::join).filter(r -> r.status()==REJECTED).count());
         }
     }
+
+    @Test void fourPartitionRoutingUsesParityForPreferredClusterAndFallbackSamePartition() throws Exception {
+        var left = new ControlledProducer(4);
+        var right = new ControlledProducer(4);
+        var genAB = new AcknowledgementReader.Generation(A, B, 4);
+        var genBA = new AcknowledgementReader.Generation(B, A, 4);
+        try (var pub = new RoutedKafkaPublisher(new PublishConfig("events", TIMEOUT, 4, 128, Duration.ofMillis(200)),
+                left, right, clock::get)) {
+            pub.observe(0, genAB);
+            pub.observe(1, genBA);
+            Event p2 = eventForPartition(2, 4);
+            Event p3 = eventForPartition(3, 4);
+
+            // Partition 2 (even) prefers Cluster A, confirms via replication ACK on partition 2.
+            var res2 = pub.send(p2).toCompletableFuture();
+            var raw2 = left.next();
+            assertEquals(2, raw2.partition());
+            left.completeNext();
+            var ack2 = ackFor(raw2, p2, 2, 0, 5);
+            var rec2 = ack2.record("ack");
+            pub.receipt(0, new ConsumerRecord<>(rec2.topic(), rec2.partition(), 0, rec2.key(), rec2.value()), genAB);
+            var out2 = res2.get(2, TimeUnit.SECONDS);
+            assertEquals(CONFIRMED, out2.status());
+            assertEquals(2, out2.partition());
+            assertTrue(right.history().isEmpty());
+
+            // Partition 3 (odd) prefers Cluster B; on failure it falls back to Cluster A on the same partition 3.
+            var res3 = pub.send(p3).toCompletableFuture();
+            var raw3B = right.next();
+            assertEquals(3, raw3B.partition());
+            right.errorNext(new TimeoutException());
+            var raw3A = left.next();
+            assertEquals(3, raw3A.partition());
+            left.completeNext();
+            var ack3 = ackFor(raw3A, p3, 3, 0, 9);
+            var rec3 = ack3.record("ack");
+            pub.receipt(0, new ConsumerRecord<>(rec3.topic(), rec3.partition(), 0, rec3.key(), rec3.value()), genAB);
+            var out3 = res3.get(2, TimeUnit.SECONDS);
+            assertEquals(CONFIRMED, out3.status());
+            assertEquals(3, out3.partition());
+        }
+    }
+
+    @Test void oddOrMismatchedPartitionCountsAreRejectedDuringDispatch() throws Exception {
+        // Odd partition count (3) rejected on both clusters -> UNKNOWN.
+        var oddA = new ControlledProducer(3);
+        var oddB = new ControlledProducer(3);
+        try (var pub = new RoutedKafkaPublisher(new PublishConfig("events", TIMEOUT, 2, 128, Duration.ofMillis(200)),
+                oddA, oddB, clock::get)) {
+            var res = pub.send(EVENT).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            assertEquals(UNKNOWN, res.status());
+            assertTrue(oddA.history().isEmpty());
+            assertTrue(oddB.history().isEmpty());
+        }
+        // Mismatched partition count (4 on A, 2 on B): fallback to B is rejected when A fails after resolving 4.
+        var fourA = new ControlledProducer(4);
+        var twoB = new ControlledProducer(2);
+        try (var pub = new RoutedKafkaPublisher(new PublishConfig("events", TIMEOUT, 2, 128, Duration.ofMillis(200)),
+                fourA, twoB, clock::get)) {
+            Event p2 = eventForPartition(2, 4);
+            var res = pub.send(p2).toCompletableFuture();
+            fourA.next();
+            fourA.errorNext(new TimeoutException());
+            var out = res.get(2, TimeUnit.SECONDS);
+            assertEquals(UNKNOWN, out.status());
+            assertTrue(twoB.history().isEmpty());
+        }
+    }
+
+    private static Event eventForPartition(int targetPartition, int partitionCount) {
+        for (int i = 0; i < 200; i++) {
+            var candidate = new Event("evt-p" + targetPartition + "-" + i, "key-" + i, new byte[] {1, 2});
+            if (candidate.partition(partitionCount) == targetPartition) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("could not find key for partition " + targetPartition);
+    }
+
+    private static ReplicationAck ackFor(ProducerRecord<byte[], byte[]> raw, Event event, int partition,
+                                         long from, long to) {
+        var bytes = ByteBuffer.wrap(raw.headers().lastHeader(EventCodec.ATTEMPT_HEADER).value());
+        var id = new UUID(bytes.getLong(), bytes.getLong());
+        return new ReplicationAck(id, event.eventId(), EventCodec.hash(event.key(), event.payload()),
+                partition, A, from, B, to);
+    }
     private void fallback() { clock.set(Duration.ofSeconds(1).toNanos()); publisher.expirePending(); }
     private void expire() { clock.set(TIMEOUT.toNanos()); publisher.expirePending(); }
     private static ReplicationAck ack(ProducerRecord<byte[],byte[]> raw, Event event, long from, long to) {
@@ -389,7 +475,11 @@ class RoutedKafkaPublisherTest {
         private volatile boolean wrongTopology;
 
         private ControlledProducer() {
-            super(cluster(), false, null, new ByteArraySerializer(), new ByteArraySerializer());
+            this(2);
+        }
+
+        private ControlledProducer(int partitionCount) {
+            super(cluster(partitionCount), false, null, new ByteArraySerializer(), new ByteArraySerializer());
         }
 
         @Override
@@ -424,12 +514,14 @@ class RoutedKafkaPublisherTest {
             return record;
         }
 
-        private static Cluster cluster() {
+        private static Cluster cluster(int partitionCount) {
             Node node = new Node(1, "localhost", 9092);
             Node[] replicas = {node};
-            return new Cluster("test", List.of(node), List.of(
-                    new PartitionInfo("events", 0, node, replicas, replicas),
-                    new PartitionInfo("events", 1, node, replicas, replicas)), Set.of(), Set.of());
+            var infos = new java.util.ArrayList<PartitionInfo>(partitionCount);
+            for (int partition = 0; partition < partitionCount; partition++) {
+                infos.add(new PartitionInfo("events", partition, node, replicas, replicas));
+            }
+            return new Cluster("test", List.of(node), infos, Set.of(), Set.of());
         }
     }
 }

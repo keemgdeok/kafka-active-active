@@ -37,8 +37,8 @@ import org.apache.kafka.clients.producer.RecordMetadata;
 /**
  * Key-routed publisher across two independent Kafka deployments.
  *
- * <p>Normal writes go to the preferred cluster for the event partition (partition 0 to cluster A,
- * partition 1 to cluster B). If the preferred write fails or exceeds {@link PublishConfig#preferredAckTimeout()},
+ * <p>Normal writes go to the preferred cluster for the event partition (even partitions to cluster A,
+ * odd partitions to cluster B). If the preferred write fails or exceeds {@link PublishConfig#preferredAckTimeout()},
  * the publisher attempts one fallback write to the same partition on the peer cluster.
  *
  * <p>Dual-store {@link PublishResult.Status#CONFIRMED} outcomes require either direct ACKs from both
@@ -62,6 +62,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             new java.util.concurrent.atomic.AtomicReferenceArray<>(2);
     private final java.util.concurrent.atomic.AtomicLong invalidReceipts = new java.util.concurrent.atomic.AtomicLong();
     private List<AcknowledgementReader> readers = List.of();
+    private volatile int knownPartitionCount;
     private volatile boolean closed;
 
     public record RuntimeStatus(int pendingRequests, boolean clusterAConfirmationReady,
@@ -72,7 +73,12 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
                 invalidReceipts.get(), readers.isEmpty() ? null : readers.get(0).failure(),
                 readers.isEmpty() ? null : readers.get(1).failure());
     }
-    void observe(int side, AcknowledgementReader.Generation generation) { generations.set(side, generation); }
+    void observe(int side, AcknowledgementReader.Generation generation) {
+        generations.set(side, generation);
+        if (generation != null) {
+            knownPartitionCount = generation.partitionCount();
+        }
+    }
     boolean hasMatchingPending(Iterable<org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]>> records) {
         if (requestsByAttemptId.isEmpty()) { return false; }
         for (var record : records) {
@@ -180,9 +186,14 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         return request.response.minimalCompletionStage();
     }
 
-    private static CompletionStage<PublishResult> rejected(Event event, String reason) {
-        return CompletableFuture.completedStage(new PublishResult(event.eventId(), event.partition(), REJECTED,
+    private CompletionStage<PublishResult> rejected(Event event, String reason) {
+        return CompletableFuture.completedStage(new PublishResult(event.eventId(), defaultPartition(event), REJECTED,
                 PublishResult.BrokerResult.unconfirmed(), PublishResult.BrokerResult.unconfirmed(), reason));
+    }
+
+    private int defaultPartition(Event event) {
+        int count = knownPartitionCount;
+        return count > 0 ? event.partition(count) : event.partition();
     }
 
     private void dispatch(Request request, int side) {
@@ -192,16 +203,26 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
                 return;
             }
             var partitions = producers.get(side).partitionsFor(config.topic());
-            if (partitions.size() != EventConstraints.PARTITION_COUNT || partitions.stream().anyMatch(p -> p.replicas().length != 1)) {
-                throw new IllegalStateException("business topic must have two RF=1 partitions");
+            int count = partitions.size();
+            if (!EventConstraints.isValidPartitionCount(count)
+                    || partitions.stream().anyMatch(p -> p.replicas().length != 1)) {
+                throw new IllegalStateException("business topic must have an even number (2.."
+                        + EventConstraints.MAX_PARTITION_COUNT + ") of RF=1 partitions");
+            }
+            var localGen = generations.get(side);
+            var peerGen = generations.get(1 - side);
+            if ((localGen != null && localGen.partitionCount() != count)
+                    || (peerGen != null && peerGen.partitionCount() != count)) {
+                throw new IllegalStateException("business topic partition count mismatch between clusters");
             }
             if (!request.canDispatch()) {
                 request.finished(side, null, null);
                 return;
             }
             Event event = request.event;
+            request.resolvePartitionCount(count);
             request.captureGeneration(side);
-            var record = EventCodec.raw(config.topic(), event, request.attempts[side].id);
+            var record = EventCodec.raw(config.topic(), event, request.attempts[side].id, count);
             producers.get(side).send(record, (metadata, error) -> request.finished(side, metadata, error));
         } catch (RuntimeException failure) {
             request.finished(side, null, failure);
@@ -273,7 +294,9 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
 
     private final class Request {
         private final Event event;
-        private final int partition;
+        private final int preferredSide;
+        private int partitionCount;
+        private int partition = -1;
         private final long deadline;
         private final long fallbackAt;
         private final CompletableFuture<PublishResult> response = new CompletableFuture<>();
@@ -285,16 +308,27 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
 
         private Request(Event event) {
             this.event = event;
-            partition = event.partition();
+            preferredSide = EventConstraints.preferredSide(event.partition());
             long admittedAt = clock.getAsLong();
             deadline = admittedAt + config.timeout().toNanos();
             fallbackAt = admittedAt + config.preferredAckTimeout().toNanos();
+        }
+        private synchronized void resolvePartitionCount(int count) {
+            EventConstraints.validatePartitionCount(count);
+            if (partitionCount == 0) {
+                partitionCount = count;
+                partition = event.partition(count);
+                knownPartitionCount = count;
+            } else if (partitionCount != count) {
+                throw new IllegalStateException("business topic partition count mismatch between clusters: "
+                        + partitionCount + " vs " + count);
+            }
         }
         private synchronized void start() {
             deadlineTask = timer.schedule(this::expire, config.timeout().toNanos(), TimeUnit.NANOSECONDS);
             fallbackTask = timer.schedule(this::fallbackIfNeeded,
                     config.preferredAckTimeout().toNanos(), TimeUnit.NANOSECONDS);
-            schedule(partition);
+            schedule(preferredSide);
         }
         private synchronized boolean canDispatch() {
             return !closed && !responseFrozen && clock.getAsLong() - deadline < 0;
@@ -309,8 +343,8 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             catch (java.util.concurrent.RejectedExecutionException stopped) { finished(side, null, stopped); }
         }
         private synchronized void fallbackIfNeeded() {
-            if (attempts[partition].rawOffset == null && clock.getAsLong() - fallbackAt >= 0) {
-                schedule(1 - partition);
+            if (attempts[preferredSide].rawOffset == null && clock.getAsLong() - fallbackAt >= 0) {
+                schedule(1 - preferredSide);
             }
         }
         private synchronized void finished(int side, RecordMetadata metadata, Exception error) {
@@ -320,17 +354,17 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             if (clock.getAsLong() - deadline >= 0 && !responseFrozen) { freezeResponse("deadline elapsed"); }
             if (!responseFrozen) {
                 if (metadata != null && error == null && metadata.hasOffset()
-                        && metadata.partition() == partition && metadata.topic().equals(config.topic())) {
+                        && partition >= 0 && metadata.partition() == partition && metadata.topic().equals(config.topic())) {
                     attempt.rawOffset = metadata.offset();
                     attempt.outcome = new PublishResult.BrokerResult(ACKNOWLEDGED, metadata.offset(), null);
-                    if (side == partition && fallbackTask != null) { fallbackTask.cancel(false); }
+                    if (side == preferredSide && fallbackTask != null) { fallbackTask.cancel(false); }
                     if (attempt.earlyReceipt != null) { applyReceipt(side, attempt.earlyReceipt); }
                 } else if (error != null || metadata != null) {
                     if (attempt.outcome.delivery() != ACKNOWLEDGED) {
                         attempt.outcome = new PublishResult.BrokerResult(FAILED, null,
                                 error == null ? "InvalidMetadata" : error.getClass().getSimpleName());
                     }
-                    if (side == partition) { schedule(1 - side); }
+                    if (side == preferredSide) { schedule(1 - side); }
                 }
                 if (ackCount() == 2) { freezeResponse("both storage ACKs confirmed"); }
                 else if (ackCount() == 1 && cannotConfirmSecondStore()) {
@@ -347,7 +381,8 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             var attempt = attempts[side];
             if (clock.getAsLong() - deadline >= 0) { freezeResponse("deadline elapsed"); }
             else if (!attempt.canReceiveReceipt() || !attempt.id.equals(ack.attempt())
-                    || !event.eventId().equals(ack.eventId()) || partition != ack.partition()
+                    || !event.eventId().equals(ack.eventId())
+                    || partitionCount != actual.partitionCount() || partition != ack.partition()
                     || !java.util.Arrays.equals(EventCodec.hash(event.key(), event.payload()), ack.hash())
                     || !attempt.generation.equals(actual)
                     || !actual.source().equals(ack.source()) || !actual.target().equals(ack.target())) {
@@ -393,7 +428,8 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             if (responseFrozen) { return; }
             int count = ackCount();
             boolean confirmed = count == 2 && hasIndependentAckEvidence();
-            var result = new PublishResult(event.eventId(), partition,
+            int resolvedPartition = partition >= 0 ? partition : defaultPartition(event);
+            var result = new PublishResult(event.eventId(), resolvedPartition,
                     confirmed ? CONFIRMED : count >= 1 ? ACCEPTED_DEGRADED : UNKNOWN,
                     attempts[0].outcome, attempts[1].outcome, count == 2 && !confirmed
                             ? "two ACKs observed without distinct native log identities" : reason);

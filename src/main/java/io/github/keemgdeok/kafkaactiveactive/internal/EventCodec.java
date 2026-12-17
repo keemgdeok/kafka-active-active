@@ -27,14 +27,22 @@ public final class EventCodec {
     private EventCodec() {}
 
     public static ProducerRecord<byte[], byte[]> encode(String topic, Event event) {
-        return new ProducerRecord<>(topic, event.partition(), null,
+        return encode(topic, event, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    public static ProducerRecord<byte[], byte[]> encode(String topic, Event event, int partitionCount) {
+        return new ProducerRecord<>(topic, event.partition(partitionCount), null,
                 event.key().getBytes(StandardCharsets.UTF_8), event.payload(), List.of(
                 new RecordHeader(EVENT_ID_HEADER, event.eventId().getBytes(StandardCharsets.UTF_8)),
                 new RecordHeader(FORMAT_HEADER, new byte[] {1})));
     }
 
     public static ProducerRecord<byte[], byte[]> raw(String topic, Event event, UUID attempt) {
-        return new ProducerRecord<>(topic, event.partition(), null,
+        return raw(topic, event, attempt, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    public static ProducerRecord<byte[], byte[]> raw(String topic, Event event, UUID attempt, int partitionCount) {
+        return new ProducerRecord<>(topic, event.partition(partitionCount), null,
                 event.key().getBytes(StandardCharsets.UTF_8), event.payload(), List.of(
                 new RecordHeader(EVENT_ID_HEADER, event.eventId().getBytes(StandardCharsets.UTF_8)),
                 new RecordHeader(FORMAT_HEADER, new byte[] {2}),
@@ -44,7 +52,12 @@ public final class EventCodec {
 
     public static ProducerRecord<byte[], byte[]> replica(String topic, ConsumerRecord<byte[], byte[]> record,
                                                         int maxBytes) {
-        identity(record, maxBytes);
+        return replica(topic, record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    public static ProducerRecord<byte[], byte[]> replica(String topic, ConsumerRecord<byte[], byte[]> record,
+                                                        int maxBytes, int partitionCount) {
+        identity(record, maxBytes, partitionCount);
         var headers = new RecordHeaders(record.headers().toArray());
         headers.remove(FORMAT_HEADER).remove(KIND_HEADER).remove(ATTEMPT_HEADER);
         headers.add(FORMAT_HEADER, new byte[] {2}).add(KIND_HEADER, new byte[] {1});
@@ -78,13 +91,22 @@ public final class EventCodec {
     }
 
     public static Event event(ConsumerRecord<byte[], byte[]> record, int maxBytes) {
-        Identity identity = identity(record, maxBytes);
+        return event(record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    public static Event event(ConsumerRecord<byte[], byte[]> record, int maxBytes, int partitionCount) {
+        Identity identity = identity(record, maxBytes, partitionCount);
         return new Event(identity.id(), text(record.key()), record.value());
     }
 
     public static String utf8(byte[] value) { return text(value); }
 
     public static Identity identity(ConsumerRecord<byte[], byte[]> record, int maxBytes) {
+        return identity(record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    public static Identity identity(ConsumerRecord<byte[], byte[]> record, int maxBytes, int partitionCount) {
+        EventConstraints.validatePartitionCount(partitionCount);
         byte[] id = uniqueHeader(record, EVENT_ID_HEADER);
         kind(record);
         if (record.key() == null || record.value() == null
@@ -93,7 +115,8 @@ public final class EventCodec {
         }
         String eventId = text(id);
         String key = text(record.key());
-        if (eventId.isBlank() || key.isBlank() || record.partition() != EventConstraints.partition(record.key())) {
+        if (eventId.isBlank() || key.isBlank()
+                || record.partition() != EventConstraints.partition(record.key(), partitionCount)) {
             throw invalid("invalid event ID, key or partition");
         }
         return new Identity(eventId, hash(key, record.value()));

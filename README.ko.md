@@ -36,7 +36,7 @@ A가 멈춘 동안 B에서 발행과 소비를 이어간다. A가 돌아오면 �
 
 ![A.P0과 B.P1로 RAW 발행, Kafka A와 B 사이 복제, A에서 소비, 수동 전환 후 B에서 소비하는 점선 경로](assets/kafka-routing-consumer-switch.svg)
 
-담당 Kafka에 쓰지 못하거나 ACK 기한이 지나면 상대 Kafka의 같은 파티션에 한 번 쓰기를 시도한다. 각 소비 그룹은 한 번에 Kafka 한 곳에서 두 파티션을 읽는다. 자동 소비 승격, 클러스터 간 분산 트랜잭션, 장애 중 엄격한 key 순서, 유일하게 남은 사본의 저장소 손실 방어, 외부 시스템 쓰기의 exactly-once는 범위 밖이다.
+담당 Kafka에 쓰지 못하거나 ACK 기한이 지나면 상대 Kafka의 같은 파티션에 한 번 쓰기를 시도한다. 짝수 파티션은 A, 홀수 파티션은 B를 우선 대상으로 사용한다. 각 소비 그룹은 한 번에 Kafka 한 곳에서 모든 파티션을 읽는다. 자동 소비 승격, 클러스터 간 분산 트랜잭션, 장애 중 엄격한 key 순서, 유일하게 남은 사본의 저장소 손실 방어, 외부 시스템 쓰기의 exactly-once는 범위 밖이다.
 
 ## Java 사용법
 
@@ -59,7 +59,7 @@ var resultStage = publisher.send(new Event(eventId, key, payloadBytes));
 | 입력 | 조건 |
 |---|---|
 | 접속 설정 | A/B별 `bootstrap.servers` 맵과 인증 설정 |
-| 이벤트 토픽 | 양쪽에 같은 이름으로 만든 새 SDK 전용 토픽, 파티션 2개, 복제 계수 1, offset 0부터 이력 보존 |
+| 이벤트 토픽 | 양쪽에 같은 이름과 동일한 짝수 파티션 수(`2..256`, 예: 2 또는 4)로 만든 새 SDK 전용 토픽, 복제 계수 1, offset 0부터 이력 보존 |
 | 보존 설정 | `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1` |
 | 이벤트 크기 | `maxEventBytes` 기본값은 UTF-8 이벤트 ID, UTF-8 key, payload를 합해 900,000바이트다. 발행·복제·소비·복구에 같은 값을 사용한다. |
 

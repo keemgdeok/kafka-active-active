@@ -43,7 +43,18 @@ public final class EventAudit {
         long conflicts = 0;
         long inversions = 0;
         try (var consumer = new KafkaConsumer<byte[], byte[]>(properties)) {
-            var partitions = topics.stream().flatMap(topic -> List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1)).stream()).toList();
+            Map<String, Integer> partitionCounts = new HashMap<>();
+            var partitions = new java.util.ArrayList<TopicPartition>();
+            for (String topic : topics) {
+                var infos = consumer.partitionsFor(topic, Duration.ofSeconds(10));
+                if (infos == null || infos.isEmpty()) {
+                    throw new IllegalStateException("topic metadata unavailable for audit: " + topic);
+                }
+                partitionCounts.put(topic, infos.size());
+                for (int partition = 0; partition < infos.size(); partition++) {
+                    partitions.add(new TopicPartition(topic, partition));
+                }
+            }
             consumer.assign(partitions);
             consumer.seekToBeginning(partitions);
             var ends = consumer.endOffsets(partitions, Duration.ofSeconds(10));
@@ -53,12 +64,13 @@ public final class EventAudit {
                 for (var record : consumer.poll(Duration.ofMillis(100))) {
                     if (record.offset() >= ends.get(new TopicPartition(record.topic(), record.partition()))) { continue; }
                     physical++;
-                    var identity = EventCodec.identity(record, EventConstraints.MAX_EVENT_BYTES);
+                    int partitionCount = partitionCounts.get(record.topic());
+                    var identity = EventCodec.identity(record, EventConstraints.MAX_EVENT_BYTES, partitionCount);
                     roles.merge(EventCodec.kind(record).name() + ".P" + record.partition(), 1L, Long::sum);
                     Event event = byId.get(identity.id());
                     if (event == null) { unexpected.add(identity.id()); continue; }
                     if (!Arrays.equals(event.payload(), record.value()) || !Arrays.equals(event.key().getBytes(StandardCharsets.UTF_8), record.key())
-                            || event.partition() != record.partition()) { conflicts++; }
+                            || event.partition(partitionCount) != record.partition()) { conflicts++; }
                     if (seen.add(identity.id())) {
                         String key = record.topic() + ":" + event.key();
                         int index = sequence.get(identity.id());

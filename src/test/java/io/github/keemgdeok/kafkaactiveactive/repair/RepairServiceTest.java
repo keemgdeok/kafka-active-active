@@ -347,9 +347,55 @@ class RepairServiceTest {
         }
     }
 
+    @Test
+    void fourPartitionRepairCopiesAllMissingPartitionsAndRejectsOddOrMismatchedCounts() {
+        FakeLog left = new FakeLog("cluster-a", 4);
+        FakeLog right = new FakeLog("cluster-b", 4);
+        for (int p = 0; p < 4; p++) {
+            String key = keyForPartition(p, 4);
+            if (p % 2 == 0) {
+                left.add("evt-p" + p, key, "payload-" + p);
+            } else {
+                right.add("evt-p" + p, key, "payload-" + p);
+            }
+        }
+        var config = RepairConfig.defaults("events");
+        try (var repair = new RepairService(config, d -> left, d -> right, System::nanoTime)) {
+            var report = repair.runOnce();
+            assertEquals(4, report.uniqueEvents());
+            assertEquals(2, report.copiedToA());
+            assertEquals(2, report.copiedToB());
+        }
+
+        FakeLog oddA = new FakeLog("cluster-a", 3);
+        FakeLog oddB = new FakeLog("cluster-b", 3);
+        try (var repair = new RepairService(config, d -> oddA, d -> oddB, System::nanoTime)) {
+            var failure = assertThrows(RepairException.class, repair::runOnce);
+            assertEquals(RepairException.Reason.INVALID_TOPOLOGY, failure.reason());
+        }
+
+        FakeLog fourA = new FakeLog("cluster-a", 4);
+        FakeLog twoB = new FakeLog("cluster-b", 2);
+        try (var repair = new RepairService(config, d -> fourA, d -> twoB, System::nanoTime)) {
+            var failure = assertThrows(RepairException.class, repair::runOnce);
+            assertEquals(RepairException.Reason.INVALID_TOPOLOGY, failure.reason());
+        }
+    }
+
+    private static String keyForPartition(int target, int count) {
+        for (int i = 0; i < 200; i++) {
+            String candidate = "k-" + i;
+            if (new Event("id", candidate, new byte[0]).partition(count) == target) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("no key for partition " + target);
+    }
+
     private static final class FakeLog implements RepairLog {
         private final List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
         private final List<Integer> batchSizes = new ArrayList<>();
+        private final int partitionCount;
         private String clusterId;
         private String topicId;
         private int captures;
@@ -364,6 +410,11 @@ class RepairServiceTest {
         private IntConsumer onCapture = ignored -> {};
 
         private FakeLog(String name) {
+            this(name, 2);
+        }
+
+        private FakeLog(String name, int partitionCount) {
+            this.partitionCount = partitionCount;
             clusterId = name;
             topicId = name + "-topic";
         }
@@ -373,7 +424,9 @@ class RepairServiceTest {
         }
 
         private ConsumerRecord<byte[], byte[]> addBytes(String id, String key, byte[] payload) {
-            int partition = new Event(id, key, new byte[0]).partition();
+            int partition = partitionCount >= 2 && partitionCount % 2 == 0
+                    ? new Event(id, key, new byte[0]).partition(partitionCount)
+                    : 0;
             long offset = records.stream().filter(record -> record.partition() == partition).count();
             var record = new ConsumerRecord<>("events", partition, offset,
                     key.getBytes(StandardCharsets.UTF_8), payload);
@@ -386,11 +439,13 @@ class RepairServiceTest {
         @Override
         public RepairReport.LogBoundary capture() {
             onCapture.accept(++captures);
-            return new RepairReport.LogBoundary(clusterId, topicId, Map.of(
-                    0, new RepairReport.PartitionBoundary(beginning,
-                            records.stream().filter(r -> r.partition() == 0).count(), epoch),
-                    1, new RepairReport.PartitionBoundary(beginning,
-                            records.stream().filter(r -> r.partition() == 1).count(), epoch)));
+            var map = new java.util.HashMap<Integer, RepairReport.PartitionBoundary>(partitionCount);
+            for (int p = 0; p < partitionCount; p++) {
+                int partition = p;
+                map.put(partition, new RepairReport.PartitionBoundary(beginning,
+                        records.stream().filter(r -> r.partition() == partition).count(), epoch));
+            }
+            return new RepairReport.LogBoundary(clusterId, topicId, map);
         }
 
         @Override

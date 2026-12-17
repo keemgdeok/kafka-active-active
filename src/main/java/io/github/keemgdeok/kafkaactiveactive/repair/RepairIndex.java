@@ -4,21 +4,29 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
+import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
 final class RepairIndex {
     private final RepairConfig config;
+    private final int partitionCount;
     private final Map<String, Entry> entries = new HashMap<>();
     private final int[] missingOn = new int[2];
     private long bytes;
     private long records;
 
     RepairIndex(RepairConfig config) {
+        this(config, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    RepairIndex(RepairConfig config, int partitionCount) {
+        EventConstraints.validatePartitionCount(partitionCount);
         this.config = config;
+        this.partitionCount = partitionCount;
     }
 
     void add(ConsumerRecord<byte[], byte[]> record, int side) {
-        Value value = decode(record, config.maxEventBytes());
+        Value value = decode(record, config.maxEventBytes(), partitionCount);
         Entry entry = entries.get(value.id());
         if (entry == null) {
             long cost = 192L + 2L * value.id().length();
@@ -44,7 +52,7 @@ final class RepairIndex {
     }
 
     String missingIdOnOtherSide(ConsumerRecord<byte[], byte[]> record, int source) {
-        Value value = decode(record, config.maxEventBytes());
+        Value value = decode(record, config.maxEventBytes(), partitionCount);
         Entry entry = entries.get(value.id());
         if (entry == null) {
             throw new RepairException(RepairException.Reason.LOG_CHANGED, "record was not in the captured index");
@@ -54,7 +62,7 @@ final class RepairIndex {
     }
 
     void copied(ConsumerRecord<byte[], byte[]> record, int target) {
-        Value value = decode(record, config.maxEventBytes());
+        Value value = decode(record, config.maxEventBytes(), partitionCount);
         Entry entry = entries.get(value.id());
         requireMatch(entry, value, record.partition());
         if (!entry.present[target]) {
@@ -81,8 +89,13 @@ final class RepairIndex {
     }
 
     static Value decode(ConsumerRecord<byte[], byte[]> record, int maxBytes) {
+        return decode(record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
+    }
+
+    static Value decode(ConsumerRecord<byte[], byte[]> record, int maxBytes, int partitionCount) {
         try {
-            var identity = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.identity(record, maxBytes);
+            var identity = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.identity(
+                    record, maxBytes, partitionCount);
             return new Value(identity.id(), identity.hash());
         } catch (IllegalArgumentException invalid) {
             throw new RepairException(RepairException.Reason.INVALID_RECORD, invalid.getMessage(), invalid);
