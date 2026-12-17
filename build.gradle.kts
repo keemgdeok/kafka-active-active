@@ -192,6 +192,9 @@ configurations[faultTest.runtimeOnlyConfigurationName].extendsFrom(configuration
 val baselineTest = sourceSets.create("baselineTest")
 configurations[baselineTest.implementationConfigurationName].extendsFrom(configurations[integrationTest.implementationConfigurationName])
 configurations[baselineTest.runtimeOnlyConfigurationName].extendsFrom(configurations[integrationTest.runtimeOnlyConfigurationName])
+val benchmarkTest = sourceSets.create("benchmarkTest")
+configurations[benchmarkTest.implementationConfigurationName].extendsFrom(configurations[faultTest.implementationConfigurationName])
+configurations[benchmarkTest.runtimeOnlyConfigurationName].extendsFrom(configurations[faultTest.runtimeOnlyConfigurationName])
 
 dependencies {
     api("org.apache.kafka:kafka-clients:4.3.2")
@@ -210,6 +213,8 @@ dependencies {
     add(faultTest.implementationConfigurationName, integrationTest.output)
     add(faultTest.implementationConfigurationName, "org.testcontainers:testcontainers-toxiproxy:2.0.5")
     add(baselineTest.implementationConfigurationName, integrationTest.output)
+    add(benchmarkTest.implementationConfigurationName, integrationTest.output)
+    add(benchmarkTest.implementationConfigurationName, faultTest.output)
 }
 
 tasks.register<Test>("integrationTest") {
@@ -242,6 +247,22 @@ tasks.register<Test>("baselineTest") {
     systemProperty("kaa.baseline.seed", providers.gradleProperty("baselineSeed").getOrElse("0"))
     shouldRunAfter(tasks.named("faultTest"))
     timeout.set(Duration.ofMinutes(10))
+    outputs.upToDateWhen { false }
+}
+
+tasks.register<Test>("benchmarkTest") {
+    description = "Runs opt-in sustained concurrent load and large-scale cold replay benchmarks. Requires Docker."
+    group = "verification"
+    testClassesDirs = benchmarkTest.output.classesDirs
+    classpath = benchmarkTest.runtimeClasspath
+    maxHeapSize = "1536m"
+    systemProperty("kaa.benchmark.seed", providers.gradleProperty("benchmarkSeed").getOrElse("0"))
+    systemProperty("kaa.benchmark.loadEvents", providers.gradleProperty("benchmarkLoadEvents").getOrElse("400"))
+    systemProperty("kaa.benchmark.replayScales", providers.gradleProperty("benchmarkReplayScales").getOrElse("10000,100000"))
+    systemProperty("kaa.benchmark.rttMs", providers.gradleProperty("benchmarkRttMs").getOrElse("20"))
+    systemProperty("kaa.benchmark.commit", providers.environmentVariable("GITHUB_SHA").getOrElse(""))
+    shouldRunAfter(tasks.named("baselineTest"))
+    timeout.set(Duration.ofMinutes(45))
     outputs.upToDateWhen { false }
 }
 

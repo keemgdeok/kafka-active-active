@@ -200,6 +200,6 @@ docker compose -f infra/compose.yaml down
 
 전환 준비 중 데이터 복구는 양쪽 이벤트 로그를 offset 0부터 캡처한 경계까지 스캔한다. 제한 시간은 5분이며, 인덱스 한도는 고유 이벤트 ID 100만 개와 추정 크기 256 MiB 중 먼저 도달하는 값이다. 데이터 복구가 한도를 넘으면 준비가 실패하고 대상 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
-[발행 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [소비 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (유한 보존 설계)](adr/0001-finite-retention-and-completion-lifecycle.md) · [CI](.github/workflows/ci.yml) · [빌드 작업](build.gradle.kts)
+[발행 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [소비 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (유한 보존 설계)](adr/0001-finite-retention-and-completion-lifecycle.md) · [Dual-Host 검증 런북](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [빌드 작업](build.gradle.kts)
 
 [이슈](https://github.com/keemgdeok/kafka-active-active/issues) · [기여 가이드](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
