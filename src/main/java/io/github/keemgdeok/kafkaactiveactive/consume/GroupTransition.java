@@ -4,6 +4,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
+import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairReport;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairService;
@@ -26,6 +27,9 @@ public final class GroupTransition {
     public GroupTransition(ConsumerSettings settings, Map<String, Object> sourceProperties,
                            Map<String, Object> targetProperties, BooleanSupplier sourceProcessesStopped) {
         this.settings = Objects.requireNonNull(settings, "settings");
+        KafkaAccess.requireIndependentBootstraps(sourceProperties, targetProperties);
+        KafkaAccess.writer(sourceProperties, settings.operationTimeout(), settings.maxEventBytes());
+        KafkaAccess.writer(targetProperties, settings.operationTimeout(), settings.maxEventBytes());
         this.sourceProperties = Map.copyOf(sourceProperties);
         this.targetProperties = Map.copyOf(targetProperties);
         this.sourceProcessesStopped = Objects.requireNonNull(sourceProcessesStopped, "sourceProcessesStopped");

@@ -82,4 +82,79 @@ class CompletionMarkerTest {
         assertTrue(expired.getMessage().contains("completion replay deadline elapsed"));
         assertTrue(expired.getCause() instanceof java.util.concurrent.TimeoutException);
     }
+
+    @Test void mergedCompletionIndexTracksPresenceDetectsConflictsAndEnforcesBounds() {
+        var settings = new ConsumerSettings("events", "group", Duration.ofSeconds(1), 10, 3, 10_000, 1_024);
+        var merged = new CompletionReplicator.MergedIndex(settings);
+        var onlyA = CompletionMarker.event(DeliveryWindowTest.record("only-a", "kafka", 0, new byte[] {1}), 1_024);
+        var onlyB = CompletionMarker.event(DeliveryWindowTest.record("only-b", "hello", 0, new byte[] {2}), 1_024);
+        var both = CompletionMarker.event(DeliveryWindowTest.record("both", "kafka", 1, new byte[] {3}), 1_024);
+        var conflict = CompletionMarker.event(DeliveryWindowTest.record("both", "kafka", 1, new byte[] {9}), 1_024);
+
+        merged.add(onlyA, 0);
+        merged.add(both, 0);
+        merged.add(both, 1);
+        merged.add(onlyB, 1);
+
+        assertEquals(3, merged.size());
+        assertEquals(List.of(onlyB), merged.missingOn(0));
+        assertEquals(List.of(onlyA), merged.missingOn(1));
+
+        var mismatch = assertThrows(IllegalStateException.class, () -> merged.add(conflict, 1));
+        assertEquals("completion ID/key/payload conflict", mismatch.getMessage());
+
+        var overflow = CompletionMarker.event(DeliveryWindowTest.record("fourth", "hello", 1, new byte[] {4}), 1_024);
+        var capped = assertThrows(IllegalStateException.class, () -> merged.add(overflow, 0));
+        assertEquals("completion index limit exceeded", capped.getMessage());
+    }
+
+    @Test void unifiedKafkaClientPropertiesEnforceSafetyAndRejectBlankOrDuplicateBootstraps() {
+        var weakened = java.util.Map.<String, Object>of(
+                "bootstrap.servers", "localhost:19092",
+                "acks", "0",
+                "enable.idempotence", false,
+                "retries", 0,
+                "max.in.flight.requests.per.connection", 6);
+        var effective = io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                weakened, Duration.ofSeconds(5), 1_024);
+        assertEquals("all", effective.get("acks"));
+        assertEquals(true, effective.get("enable.idempotence"));
+        assertEquals(Integer.MAX_VALUE, effective.get("retries"));
+        assertEquals(5, effective.get("max.in.flight.requests.per.connection"));
+
+        var nullBootstrap = new java.util.HashMap<String, Object>();
+        nullBootstrap.put("bootstrap.servers", null);
+        var validA = java.util.Map.<String, Object>of("bootstrap.servers", "localhost:19092");
+        var validB = java.util.Map.<String, Object>of("bootstrap.servers", "localhost:29092");
+        var blockedB = java.util.Map.<String, Object>of(
+                "bootstrap.servers", "localhost:29092", "partitioner.class", "custom");
+        assertThrows(IllegalArgumentException.class,
+                () -> io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.requireIndependentBootstraps(nullBootstrap, validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.requireIndependentBootstraps(
+                        java.util.Map.of("bootstrap.servers", "   "), validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.requireIndependentBootstraps(validB, validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> io.github.keemgdeok.kafkaactiveactive.publish.RoutedKafkaPublisher.open(
+                        io.github.keemgdeok.kafkaactiveactive.publish.PublishConfig.defaults("events"), nullBootstrap, validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ActiveKafkaConsumer(ConsumerSettings.defaults("events", "g"), nullBootstrap, validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ActiveKafkaConsumer(ConsumerSettings.defaults("events", "g"), validA, blockedB));
+        assertThrows(IllegalArgumentException.class,
+                () -> new CompletionReplicator(ConsumerSettings.defaults("events", "g"), validB, validB));
+        assertThrows(IllegalArgumentException.class,
+                () -> new CompletionReplicator(ConsumerSettings.defaults("events", "g"), validA, blockedB));
+        assertThrows(IllegalArgumentException.class,
+                () -> new GroupTransition(ConsumerSettings.defaults("events", "g"), nullBootstrap, validB, () -> true));
+        assertThrows(IllegalArgumentException.class,
+                () -> new GroupTransition(ConsumerSettings.defaults("events", "g"), validB, validB, () -> true));
+        assertThrows(IllegalArgumentException.class,
+                () -> new GroupTransition(ConsumerSettings.defaults("events", "g"), validA, blockedB, () -> true));
+        assertThrows(IllegalArgumentException.class,
+                () -> new io.github.keemgdeok.kafkaactiveactive.repair.RepairService(
+                        io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig.defaults("events"),
+                        java.util.Map.of("bootstrap.servers", "localhost:19092", "partitioner.class", "custom"), validB));
+    }
 }

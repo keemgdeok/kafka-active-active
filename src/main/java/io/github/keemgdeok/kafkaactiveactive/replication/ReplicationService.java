@@ -73,12 +73,9 @@ public final class ReplicationService implements AutoCloseable {
         this.budgetClock = java.util.Objects.requireNonNull(budgetClock, "budgetClock");
         this.config = java.util.Objects.requireNonNull(config, "config");
         this.hook = java.util.Objects.requireNonNull(hook, "hook");
+        KafkaAccess.requireIndependentBootstraps(a, b);
         for (var map : List.of(a, b)) {
-            if (!map.containsKey("bootstrap.servers")) { throw new IllegalArgumentException("bootstrap.servers required"); }
             KafkaAccess.writer(map, config.operationTimeout(), config.maxEventBytes());
-        }
-        if (java.util.Objects.equals(a.get("bootstrap.servers"), b.get("bootstrap.servers"))) {
-            throw new IllegalArgumentException("independent bootstrap configurations required");
         }
         aToB = new Direction(0, Map.copyOf(a), Map.copyOf(b));
         bToA = new Direction(1, Map.copyOf(b), Map.copyOf(a));

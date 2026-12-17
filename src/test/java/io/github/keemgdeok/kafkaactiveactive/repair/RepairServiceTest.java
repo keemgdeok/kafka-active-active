@@ -118,6 +118,39 @@ class RepairServiceTest {
     }
 
     @Test
+    void batchedCopyDeduplicatesAcrossBatchBoundariesAndRespectsByteCap() {
+        for (int i = 0; i < 70; i++) {
+            a.add("evt-" + i, i % 2 == 0 ? "kafka" : "hello", "v-" + i);
+            if (i == 64) {
+                a.add("evt-0", "kafka", "v-0");
+                a.add("evt-64", "kafka", "v-64");
+            }
+        }
+        try (var repair = service(200, 1_000_000)) {
+            var report = repair.runOnce();
+            assertEquals(70, report.uniqueEvents());
+            assertEquals(72, report.indexedRecords());
+            assertEquals(70, report.copiedToB());
+            assertEquals(70, b.records.size());
+            assertEquals(List.of(64, 6), b.batchSizes);
+            assertEquals(0, repair.runOnce().copiedToB());
+        }
+
+        var largeA = new FakeLog("large-a");
+        var largeB = new FakeLog("large-b");
+        byte[] payload600k = new byte[600_000];
+        largeA.addBytes("big-1", "kafka", payload600k);
+        largeA.addBytes("big-2", "hello", payload600k);
+        largeA.addBytes("small-3", "kafka", new byte[] {1});
+        try (var repair = new RepairService(new RepairConfig("events", Duration.ofSeconds(30), Duration.ofSeconds(1),
+                100, 1_000_000, 700_000), deadline -> largeA, deadline -> largeB, clock::get)) {
+            var report = repair.runOnce();
+            assertEquals(3, report.copiedToB());
+            assertEquals(List.of(1, 2), largeB.batchSizes);
+        }
+    }
+
+    @Test
     void entryLimitOrByteLimitStopsBeforeCopying() {
         a.add("one", "kafka", "1");
         a.add("two", "hello", "2");
@@ -316,6 +349,7 @@ class RepairServiceTest {
 
     private static final class FakeLog implements RepairLog {
         private final List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
+        private final List<Integer> batchSizes = new ArrayList<>();
         private String clusterId;
         private String topicId;
         private int captures;
@@ -335,10 +369,14 @@ class RepairServiceTest {
         }
 
         private ConsumerRecord<byte[], byte[]> add(String id, String key, String payload) {
+            return addBytes(id, key, payload.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private ConsumerRecord<byte[], byte[]> addBytes(String id, String key, byte[] payload) {
             int partition = new Event(id, key, new byte[0]).partition();
             long offset = records.stream().filter(record -> record.partition() == partition).count();
             var record = new ConsumerRecord<>("events", partition, offset,
-                    key.getBytes(StandardCharsets.UTF_8), payload.getBytes(StandardCharsets.UTF_8));
+                    key.getBytes(StandardCharsets.UTF_8), payload);
             record.headers().add(RoutedKafkaPublisher.EVENT_ID_HEADER, id.getBytes(StandardCharsets.UTF_8));
             record.headers().add(RoutedKafkaPublisher.FORMAT_HEADER, new byte[] {1});
             records.add(record);
@@ -371,6 +409,13 @@ class RepairServiceTest {
             Runnable after = afterScan;
             afterScan = () -> {};
             after.run();
+        }
+
+        @Override
+        public void appendBatch(List<ConsumerRecord<byte[], byte[]>> batch,
+                                Consumer<ConsumerRecord<byte[], byte[]>> onAcked) {
+            batchSizes.add(batch.size());
+            RepairLog.super.appendBatch(batch, onAcked);
         }
 
         @Override

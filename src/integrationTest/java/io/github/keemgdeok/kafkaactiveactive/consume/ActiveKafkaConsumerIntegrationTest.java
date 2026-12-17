@@ -379,6 +379,127 @@ class ActiveKafkaConsumerIntegrationTest {
         }
     }
 
+    @Test void emptyBatchCommitFailureWhileFlushingSkippedOffsetsReturnsUnknownAndMarksTerminal() throws Exception {
+        String topic = "skip-fail-" + UUID.randomUUID();
+        KAFKA.createTopic(topic);
+        var settings = new ConsumerSettings(topic, "group-" + UUID.randomUUID(), Duration.ofSeconds(5), 25,
+                1_000, 1_000_000, 1_024);
+
+        try (var ledger = new CompletionLedger(settings, KAFKA.aProperties());
+             var producer = new org.apache.kafka.clients.producer.KafkaProducer<byte[], byte[]>(
+                     io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                             KAFKA.aProperties(), Duration.ofSeconds(10), 1_024))) {
+            for (int i = 0; i < 10; i++) {
+                var event = event("done-" + i, (byte) i);
+                producer.send(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.raw(topic, event, UUID.randomUUID()));
+                var hash = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.hash(event.key(), event.payload());
+                producer.send(new CompletionMarker(event.eventId(), event.partition(), hash)
+                        .record(settings.completionTopic()));
+            }
+            producer.flush();
+        }
+
+        try (var consumer = new ActiveKafkaConsumer(settings, KAFKA.aProperties(), KAFKA.bProperties(),
+                (partition, point) -> {
+                    if (point == ActiveKafkaConsumer.CommitPoint.OFFSETS_STAGED) {
+                        throw new IllegalStateException("fail skipped offset commit");
+                    }
+                })) {
+            Batch emptyWithPendingSkip = null;
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (consumer.status().filteredRecords() < 10 && System.nanoTime() < deadline) {
+                emptyWithPendingSkip = consumer.poll(Duration.ofMillis(200));
+                assertTrue(emptyWithPendingSkip.isEmpty());
+            }
+            assertEquals(10, consumer.status().filteredRecords());
+            var commit = consumer.commit(emptyWithPendingSkip.processed()).toCompletableFuture().join();
+            assertEquals(CommitResult.Status.UNKNOWN, commit.status());
+            assertTrue(commit.locallyCompletedIds().isEmpty());
+            assertThrows(IllegalStateException.class, () -> consumer.poll(Duration.ZERO));
+        }
+
+        try (var reopened = consumer(settings)) {
+            awaitFiltered(reopened, 10);
+            assertEquals(0, reopened.status().deliveredEvents());
+        }
+        assertEquals(10L, offset(settings));
+    }
+
+    @Test void partialCommitMergingSkippedPartitionAndFreshPartitionPreservesUncommittedOffset() throws Exception {
+        String topic = "skip-merge-fail-" + UUID.randomUUID();
+        KAFKA.createTopic(topic);
+        var settings = new ConsumerSettings(topic, "group-" + UUID.randomUUID(), Duration.ofSeconds(5), 10,
+                1_000, 1_000_000, 1_024);
+
+        var skippedP1 = new Event("p1-done", "hello", new byte[] {1});
+        var freshP0 = new Event("p0-fresh", "kafka", new byte[] {2});
+        try (var ledger = new CompletionLedger(settings, KAFKA.aProperties());
+             var producer = new org.apache.kafka.clients.producer.KafkaProducer<byte[], byte[]>(
+                     io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                             KAFKA.aProperties(), Duration.ofSeconds(10), 1_024))) {
+            producer.send(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.raw(topic, skippedP1, UUID.randomUUID()));
+            var hash = io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.hash(skippedP1.key(), skippedP1.payload());
+            producer.send(new CompletionMarker(skippedP1.eventId(), skippedP1.partition(), hash)
+                    .record(settings.completionTopic()));
+            producer.flush();
+        }
+
+        var firstCommitted = new java.util.concurrent.atomic.AtomicInteger(-1);
+        try (var consumer = new ActiveKafkaConsumer(settings, KAFKA.aProperties(), KAFKA.bProperties(),
+                (partition, point) -> {
+                    if (point == ActiveKafkaConsumer.CommitPoint.LOCAL_COMMITTED) {
+                        firstCommitted.compareAndSet(-1, partition);
+                    }
+                    if (point == ActiveKafkaConsumer.CommitPoint.OFFSETS_STAGED
+                            && firstCommitted.get() != -1 && firstCommitted.get() != partition) {
+                        throw new IllegalStateException("fail second partition during merged commit");
+                    }
+                })) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (consumer.status().filteredRecords() < 1 && System.nanoTime() < deadline) {
+                assertTrue(consumer.poll(Duration.ofMillis(200)).isEmpty());
+            }
+            assertEquals(1, consumer.status().filteredRecords());
+
+            try (var producer = new org.apache.kafka.clients.producer.KafkaProducer<byte[], byte[]>(
+                    io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess.writer(
+                            KAFKA.aProperties(), Duration.ofSeconds(10), 1_024))) {
+                producer.send(io.github.keemgdeok.kafkaactiveactive.internal.EventCodec.raw(topic, freshP0, UUID.randomUUID()))
+                        .get(10, TimeUnit.SECONDS);
+            }
+
+            var batch = consumer.poll(Duration.ofSeconds(5));
+            assertEquals(0, consumer.skipCommitTransactions(), "P1 skip offset must remain pending for merged commit");
+            assertEquals(List.of(freshP0.eventId()), batch.records().stream().map(d -> d.event().eventId()).toList());
+            var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+            assertEquals(CommitResult.Status.UNKNOWN, commit.status());
+            if (firstCommitted.get() == 0) {
+                assertEquals(Set.of(freshP0.eventId()), commit.locallyCompletedIds());
+            } else {
+                assertTrue(commit.locallyCompletedIds().isEmpty());
+            }
+        }
+
+        try (var reopened = consumer(settings)) {
+            if (firstCommitted.get() == 1) {
+                var remaining = awaitBatch(reopened);
+                assertEquals(List.of(freshP0.eventId()), remaining.records().stream().map(d -> d.event().eventId()).toList());
+                assertEquals(CommitResult.Status.CONFIRMED,
+                        reopened.commit(remaining.processed()).toCompletableFuture().join().status());
+            } else {
+                awaitFiltered(reopened, 1);
+                assertEquals(0, reopened.status().deliveredEvents());
+            }
+        }
+
+        try (Admin admin = Admin.create(KAFKA.aProperties())) {
+            var offsets = admin.listConsumerGroupOffsets(settings.groupId()).partitionsToOffsetAndMetadata()
+                    .get(10, TimeUnit.SECONDS);
+            assertEquals(1L, offsets.get(new TopicPartition(topic, 0)).offset());
+            assertEquals(1L, offsets.get(new TopicPartition(topic, 1)).offset());
+        }
+    }
+
     private static ConsumerSettings scenario() throws Exception {
         String topic = "consumer-" + UUID.randomUUID();
         KAFKA.createTopic(topic);

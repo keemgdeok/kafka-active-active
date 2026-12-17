@@ -1,6 +1,7 @@
 package io.github.keemgdeok.kafkaactiveactive.repair;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -12,6 +13,14 @@ interface RepairLog extends AutoCloseable {
     void scan(RepairReport.LogBoundary boundary, Map<Integer, Long> from,
               Consumer<ConsumerRecord<byte[], byte[]>> visitor);
     void append(ConsumerRecord<byte[], byte[]> record);
+
+    default void appendBatch(List<ConsumerRecord<byte[], byte[]>> records,
+                             Consumer<ConsumerRecord<byte[], byte[]>> onAcked) {
+        for (var record : records) {
+            append(record);
+            onAcked.accept(record);
+        }
+    }
 
     default void verify(RepairReport.LogBoundary boundary) {
         boundary.requireContinuation(capture());
