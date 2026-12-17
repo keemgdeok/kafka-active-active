@@ -266,7 +266,17 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             if (groupMetadata.generationId() < 0 || groupMetadata.memberId().isBlank()) {
                 throw new IllegalStateException("consumer no longer has valid group membership");
             }
-            var markers = markersByPartition.getOrDefault(partition, List.of());
+            var rawMarkers = markersByPartition.getOrDefault(partition, List.of());
+            List<CompletionMarker> markers;
+            if (settings.dedupWindow() != null && !rawMarkers.isEmpty()) {
+                long completedAtMillis = System.currentTimeMillis();
+                markers = new ArrayList<>(rawMarkers.size());
+                for (var marker : rawMarkers) {
+                    markers.add(marker.withCompletedAt(completedAtMillis));
+                }
+            } else {
+                markers = rawMarkers;
+            }
             producer.beginTransaction();
             for (var marker : markers) { producer.send(marker.record(settings.completionTopic())); }
             commitHook.accept(partition, CommitPoint.MARKERS_SENT);
@@ -429,12 +439,26 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                     throw new IllegalStateException("input offset belongs to missing/different completion history");
                 }
             });
-            if (input.beginningOffsets(partitions, settings.operationTimeout()).values().stream().anyMatch(offset -> offset != 0)) {
-                throw new IllegalStateException("business retained beginning was lost");
-            }
-            for (TopicPartition partition : partitions) {
-                var offset = offsets.get(partition);
-                input.seek(partition, offset == null ? 0 : offset.offset());
+            var beginnings = input.beginningOffsets(partitions, settings.operationTimeout());
+            if (settings.dedupWindow() == null) {
+                if (beginnings.values().stream().anyMatch(offset -> offset != 0)) {
+                    throw new IllegalStateException("business retained beginning was lost");
+                }
+                for (TopicPartition partition : partitions) {
+                    var offset = offsets.get(partition);
+                    input.seek(partition, offset == null ? 0 : offset.offset());
+                }
+            } else {
+                for (TopicPartition partition : partitions) {
+                    long beginning = beginnings.get(partition);
+                    var offset = offsets.get(partition);
+                    if (offset != null && offset.offset() < beginning) {
+                        throw new IllegalStateException(
+                                "business retained beginning advanced past committed consumer offset on partition "
+                                        + partition.partition());
+                    }
+                    input.seek(partition, offset == null ? beginning : offset.offset());
+                }
             }
         }
     }

@@ -80,15 +80,41 @@ final class CompletionLedger implements AutoCloseable {
     }
 
     private int discoverBusinessPartitionCount(long deadline) {
-        var topic = await(admin.describeTopics(List.of(settings.topic())).allTopicNames(), deadline)
-                .get(settings.topic());
+        var topicFuture = admin.describeTopics(List.of(settings.topic())).allTopicNames();
+        var businessResource = settings.dedupWindow() == null
+                ? null
+                : new ConfigResource(ConfigResource.Type.TOPIC, settings.topic());
+        var configFuture = businessResource == null ? null : admin.describeConfigs(List.of(businessResource)).all();
+        var topic = await(topicFuture, deadline).get(settings.topic());
         int count = topic.partitions().size();
         if (!EventConstraints.isValidPartitionCount(count)
                 || topic.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
             throw new IllegalStateException("business topic must have an even number (2.."
                     + EventConstraints.MAX_PARTITION_COUNT + ") of RF=1 partitions");
         }
+        if (configFuture != null) {
+            verifyBusinessRetentionForDedupWindow(await(configFuture, deadline).get(businessResource));
+        }
         return count;
+    }
+
+    private void verifyBusinessRetentionForDedupWindow(org.apache.kafka.clients.admin.Config config) {
+        if (settings.dedupWindow() == null) { return; }
+        long retentionMs = KafkaAccess.verifyBusinessRetentionConfig(
+                settings.topic(), config, settings.retentionMode());
+        long requiredMinMs;
+        try {
+            requiredMinMs = Math.addExact(retentionMs, settings.clockSkewBuffer().toMillis());
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException(
+                    "business topic retention.ms + clockSkewBuffer overflows for dedupWindow validation", overflow);
+        }
+        if (settings.dedupWindow().toMillis() < requiredMinMs) {
+            throw new IllegalArgumentException(
+                    "dedupWindow (" + settings.dedupWindow().toMillis()
+                            + "ms) must be >= business topic retention.ms (" + retentionMs
+                            + "ms) + clockSkewBuffer (" + settings.clockSkewBuffer().toMillis() + "ms)");
+        }
     }
 
     private void ensureTopic(LongSupplier deadline) {
@@ -171,10 +197,16 @@ final class CompletionLedger implements AutoCloseable {
     }
 
     void verifyActiveCommit(Snapshot boundary, String expectedBusinessTopicId, long deadline, boolean fullPolicyCheck) {
-        var resource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var completionResource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var businessResource = settings.dedupWindow() == null
+                ? null
+                : new ConfigResource(ConfigResource.Type.TOPIC, settings.topic());
         var topicsFuture = admin.describeTopics(List.of(settings.topic(), settings.completionTopic())).allTopicNames();
         var clusterFuture = admin.describeCluster().clusterId();
-        var configFuture = fullPolicyCheck ? admin.describeConfigs(List.of(resource)).all() : null;
+        var configFuture = !fullPolicyCheck ? null
+                : admin.describeConfigs(businessResource == null
+                        ? List.of(completionResource)
+                        : List.of(completionResource, businessResource)).all();
         var descriptions = await(topicsFuture, deadline);
         var business = descriptions.get(settings.topic());
         if (business.partitions().size() != partitionCount
@@ -190,7 +222,11 @@ final class CompletionLedger implements AutoCloseable {
             throw new IllegalStateException("completion topic must have " + partitionCount + " RF=1 partitions");
         }
         if (fullPolicyCheck) {
-            verifyCompletionConfig(await(configFuture, deadline).get(resource));
+            var configs = await(configFuture, deadline);
+            verifyCompletionConfig(configs.get(completionResource));
+            if (businessResource != null) {
+                verifyBusinessRetentionForDedupWindow(configs.get(businessResource));
+            }
         }
         String clusterId = await(clusterFuture, deadline);
         var ends = reader.endOffsets(partitions(), remaining(deadline));
@@ -198,17 +234,27 @@ final class CompletionLedger implements AutoCloseable {
     }
 
     void verifyPeer(Snapshot boundary, long deadline, boolean fullPolicyCheck) {
-        var resource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var completionResource = new ConfigResource(ConfigResource.Type.TOPIC, settings.completionTopic());
+        var businessResource = settings.dedupWindow() == null
+                ? null
+                : new ConfigResource(ConfigResource.Type.TOPIC, settings.topic());
         var topicFuture = admin.describeTopics(List.of(settings.completionTopic())).allTopicNames();
         var clusterFuture = admin.describeCluster().clusterId();
-        var configFuture = fullPolicyCheck ? admin.describeConfigs(List.of(resource)).all() : null;
+        var configFuture = !fullPolicyCheck ? null
+                : admin.describeConfigs(businessResource == null
+                        ? List.of(completionResource)
+                        : List.of(completionResource, businessResource)).all();
         var completion = await(topicFuture, deadline).get(settings.completionTopic());
         if (completion.partitions().size() != partitionCount
                 || completion.partitions().stream().anyMatch(p -> p.replicas().size() != 1)) {
             throw new IllegalStateException("completion topic must have " + partitionCount + " RF=1 partitions");
         }
         if (fullPolicyCheck) {
-            verifyCompletionConfig(await(configFuture, deadline).get(resource));
+            var configs = await(configFuture, deadline);
+            verifyCompletionConfig(configs.get(completionResource));
+            if (businessResource != null) {
+                verifyBusinessRetentionForDedupWindow(configs.get(businessResource));
+            }
         }
         String clusterId = await(clusterFuture, deadline);
         var ends = reader.endOffsets(partitions(), remaining(deadline));
@@ -225,12 +271,13 @@ final class CompletionLedger implements AutoCloseable {
 
     CompletedIndex replay(Snapshot boundary, java.util.Set<Integer> owned, long deadline) {
         var index = new CompletedIndex(settings);
-        replay(boundary, owned, deadline, index::add);
+        replayEntries(boundary, owned, deadline, index::apply);
         return index;
     }
 
-    void replay(Snapshot boundary, java.util.Set<Integer> owned, long deadline,
-                Consumer<CompletionMarker> visitor) {
+    void replayEntries(Snapshot boundary, java.util.Set<Integer> owned, long deadline,
+                       Consumer<CompletionMarker.Decoded> visitor) {
+        boolean allowTombstones = settings.dedupWindow() != null;
         var assigned = partitions().stream().filter(partition -> owned.contains(partition.partition())).toList();
         reader.assign(assigned);
         assigned.forEach(partition -> reader.seek(partition, boundary.beginning().get(partition)));
@@ -239,7 +286,8 @@ final class CompletionLedger implements AutoCloseable {
             if (wait.compareTo(Duration.ofMillis(100)) > 0) { wait = Duration.ofMillis(100); }
             for (var record : reader.poll(wait)) {
                 if (record.offset() < boundary.end().get(new TopicPartition(record.topic(), record.partition()))) {
-                    visitor.accept(CompletionMarker.decode(record, settings.maxEventBytes(), partitionCount));
+                    visitor.accept(CompletionMarker.decodeEntry(
+                            record, settings.maxEventBytes(), partitionCount, allowTombstones));
                 }
             }
         }
@@ -319,6 +367,20 @@ final class CompletionLedger implements AutoCloseable {
         for (var entry : pending) {
             await(entry.getValue(), deadline);
             confirmedIds.add(entry.getKey());
+        }
+    }
+
+    void appendTombstoneBatch(List<CompletionMarker> expired, long deadline) {
+        remaining(deadline);
+        var producer = writer();
+        remaining(deadline);
+        var pending = new java.util.ArrayList<Future<org.apache.kafka.clients.producer.RecordMetadata>>(expired.size());
+        for (var marker : expired) {
+            remaining(deadline);
+            pending.add(producer.send(marker.tombstoneRecord(settings.completionTopic())));
+        }
+        for (var future : pending) {
+            await(future, deadline);
         }
     }
 

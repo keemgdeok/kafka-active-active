@@ -191,4 +191,121 @@ class CompletionMarkerTest {
                         io.github.keemgdeok.kafkaactiveactive.repair.RepairConfig.defaults("events"),
                         java.util.Map.of("bootstrap.servers", "localhost:19092", "partitioner.class", "custom"), validB));
     }
+
+    @Test void v2CompletionMarkersRoundTripCoexistWithV1AndSupportTombstonesOnlyWhenEnabled() {
+        var v1 = CompletionMarker.event(DeliveryWindowTest.record("evt-upgrade", "hello", 190,
+                new byte[] {0, -1, 1}), 1_024);
+        assertEquals(CompletionMarker.NO_TIMESTAMP, v1.completedAtMillis());
+        assertEquals(CompletionMarker.V1_BYTES, v1.record("ledger").value().length);
+
+        long ts = 1_700_000_000_123L;
+        var v2 = v1.withCompletedAt(ts);
+        var encodedV2 = v2.record("ledger");
+        assertEquals(CompletionMarker.V2_BYTES, encodedV2.value().length);
+        var decodedV2 = CompletionMarker.decode(
+                new ConsumerRecord<>("ledger", v2.partition(), 3, encodedV2.key(), encodedV2.value()), 1_024);
+        assertEquals(ts, decodedV2.completedAtMillis());
+        assertTrue(v1.matches(decodedV2));
+        assertTrue(decodedV2.matches(v1));
+        assertTrue(decodedV2.isExpired(ts + 1));
+        assertTrue(!decodedV2.isExpired(ts));
+        assertTrue(!v1.isExpired(Long.MAX_VALUE));
+
+        // Reject unsupported version 3 and negative v2 timestamp.
+        byte[] v3 = new byte[45];
+        v3[0] = 3;
+        assertThrows(IllegalStateException.class, () -> CompletionMarker.decode(
+                new ConsumerRecord<>("ledger", 0, 0, "id".getBytes(StandardCharsets.UTF_8), v3), 1_024));
+        byte[] negativeTs = java.nio.ByteBuffer.allocate(45).put((byte) 2).putInt(0).putLong(-5L).put(new byte[32]).array();
+        assertThrows(IllegalStateException.class, () -> CompletionMarker.decode(
+                new ConsumerRecord<>("ledger", 0, 0, "id".getBytes(StandardCharsets.UTF_8), negativeTs), 1_024));
+
+        // Tombstones fail closed by default and decode cleanly only when allowTombstones is true.
+        var tombstone = v2.tombstoneRecord("ledger");
+        var tombstoneRecord = new ConsumerRecord<>("ledger", tombstone.partition(), 9, tombstone.key(), tombstone.value());
+        assertThrows(IllegalStateException.class, () -> CompletionMarker.decodeEntry(tombstoneRecord, 1_024, 2, false));
+        var decodedTombstone = CompletionMarker.decodeEntry(tombstoneRecord, 1_024, 2, true);
+        assertTrue(decodedTombstone.isTombstone());
+        assertEquals("evt-upgrade", decodedTombstone.id());
+        // Empty non-null byte array is still corrupt even when tombstones are allowed.
+        assertThrows(IllegalStateException.class, () -> CompletionMarker.decodeEntry(
+                new ConsumerRecord<>("ledger", 0, 9, "evt-upgrade".getBytes(StandardCharsets.UTF_8), new byte[0]),
+                1_024, 2, true));
+    }
+
+    @Test void completedIndexAndMergedIndexReclaimTombstonedBudgetAndExpireOnlyV2Markers() {
+        var finite = new ConsumerSettings("events", "group", Duration.ofSeconds(1), 10, 1, 220, 1_024)
+                .withDedupWindow(Duration.ofMinutes(10), Duration.ZERO);
+        assertEquals(io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode.FINITE_WINDOW,
+                finite.retentionMode());
+        assertEquals(io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode.INFINITE,
+                ConsumerSettings.defaults("events", "group").retentionMode());
+        assertThrows(IllegalArgumentException.class,
+                () -> ConsumerSettings.defaults("events", "group").withDedupWindow(Duration.ZERO));
+        assertThrows(IllegalArgumentException.class,
+                () -> ConsumerSettings.defaults("events", "group").withDedupWindow(Duration.ofSeconds(1), Duration.ofSeconds(-1)));
+
+        var index = new CompletedIndex(finite);
+        var first = CompletionMarker.event(DeliveryWindowTest.record("e1", "kafka", 0, new byte[] {1}), 1_024)
+                .withCompletedAt(1_000L);
+        var second = CompletionMarker.event(DeliveryWindowTest.record("e2", "kafka", 1, new byte[] {2}), 1_024)
+                .withCompletedAt(2_000L);
+        index.add(first);
+        assertEquals(1, index.size());
+        assertThrows(IllegalStateException.class, () -> index.add(second));
+        // Tombstone reclaims entry count and byte budget so second fits.
+        index.apply(new CompletionMarker.Decoded("e1", first.partition(), null));
+        assertEquals(0, index.size());
+        assertEquals(0L, index.bytes());
+        index.add(second);
+        assertEquals(1, index.size());
+
+        // MergedIndex expiry + tombstone collapse + ID reuse without false conflict.
+        var mergedSettings = ConsumerSettings.defaults("events", "group")
+                .withDedupWindow(Duration.ofSeconds(10), Duration.ZERO);
+        var merged = new CompletionReplicator.MergedIndex(mergedSettings);
+        var v1Old = CompletionMarker.event(DeliveryWindowTest.record("v1-id", "kafka", 0, new byte[] {1}), 1_024);
+        var expiredOnBoth = CompletionMarker.event(DeliveryWindowTest.record("exp-both", "kafka", 1, new byte[] {2}), 1_024)
+                .withCompletedAt(1_000L);
+        var expiredOnlyB = CompletionMarker.event(DeliveryWindowTest.record("exp-b", "hello", 0, new byte[] {3}), 1_024)
+                .withCompletedAt(1_000L);
+        var freshOnlyA = CompletionMarker.event(DeliveryWindowTest.record("fresh-a", "hello", 1, new byte[] {4}), 1_024)
+                .withCompletedAt(9_500L);
+        var reusedOld = CompletionMarker.event(DeliveryWindowTest.record("reused", "kafka", 2, new byte[] {5}), 1_024)
+                .withCompletedAt(1_000L);
+        var reusedNew = CompletionMarker.event(DeliveryWindowTest.record("reused", "kafka", 2, new byte[] {99}), 1_024)
+                .withCompletedAt(9_800L);
+
+        // Side 0 replay: v1Old, expiredOnBoth, expiredOnlyB + tombstone, freshOnlyA, reusedOld + tombstone + reusedNew.
+        merged.add(v1Old, 0);
+        merged.add(expiredOnBoth, 0);
+        merged.add(expiredOnlyB, 0);
+        merged.apply(new CompletionMarker.Decoded("exp-b", expiredOnlyB.partition(), null), 0);
+        merged.add(freshOnlyA, 0);
+        merged.add(reusedOld, 0);
+        merged.apply(new CompletionMarker.Decoded("reused", reusedOld.partition(), null), 0);
+        merged.add(reusedNew, 0);
+
+        // Side 1 replay: expiredOnBoth, expiredOnlyB (still live), reusedOld + tombstone.
+        merged.add(expiredOnBoth, 1);
+        merged.add(expiredOnlyB, 1);
+        merged.add(reusedOld, 1);
+        merged.apply(new CompletionMarker.Decoded("reused", reusedOld.partition(), null), 1);
+
+        merged.verifyCrossClusterConsistency();
+
+        long cutoff = 5_000L;
+        assertEquals(3, merged.liveCount(cutoff)); // v1Old, freshOnlyA, reusedNew
+        assertEquals(List.of(), merged.missingOn(0, cutoff)); // expiredOnlyB must NOT be copied back to A
+        var missingOnB = merged.missingOn(1, cutoff);
+        assertEquals(3, missingOnB.size()); // v1Old, freshOnlyA, reusedNew
+        assertEquals(List.of(expiredOnBoth), merged.expiredOn(0, cutoff));
+        assertEquals(2, merged.expiredOn(1, cutoff).size()); // expiredOnBoth + expiredOnlyB
+
+        // Live conflicting final state across clusters still fails closed in verifyCrossClusterConsistency.
+        var conflicting = new CompletionReplicator.MergedIndex(mergedSettings);
+        conflicting.add(reusedNew, 0);
+        conflicting.add(reusedOld, 1);
+        assertThrows(IllegalStateException.class, conflicting::verifyCrossClusterConsistency);
+    }
 }
