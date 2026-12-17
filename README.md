@@ -200,6 +200,6 @@ For a manual switch, stop all source consumers and keep them stopped. With both 
 
 During preparation, data repair scans both event logs from offset 0 up to the captured boundaries. It has a 5-minute deadline and an index limit of 1,000,000 unique event IDs or an estimated 256 MiB, whichever is reached first. If data repair exceeds a limit, preparation fails before the target consumer starts. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
-[Publisher settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [Consumer settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [CI](.github/workflows/ci.yml) · [Build tasks](build.gradle.kts)
+[Publisher settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [Consumer settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (Finite Retention)](adr/0001-finite-retention-and-completion-lifecycle.md) · [CI](.github/workflows/ci.yml) · [Build tasks](build.gradle.kts)
 
 [Issues](https://github.com/keemgdeok/kafka-active-active/issues) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
