@@ -1,0 +1,70 @@
+name: Scale and load benchmarks
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      load_events:
+        description: 'Events for sustained concurrent load benchmark'
+        required: true
+        default: '400'
+        type: string
+      replay_scales:
+        description: 'Comma-separated cold replay entry counts (e.g. 10000,100000)'
+        required: true
+        default: '10000,100000'
+        type: string
+      rtt_ms:
+        description: 'Simulated one-way+return RTT in ms via Toxiproxy'
+        required: true
+        default: '20'
+        type: string
+      seed:
+        description: 'Deterministic dataset seed'
+        required: true
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmarks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - run: docker version
+      - run: |
+          ./gradlew --no-daemon benchmarkTest \
+            "-PbenchmarkLoadEvents=$LOAD_EVENTS" \
+            "-PbenchmarkReplayScales=$REPLAY_SCALES" \
+            "-PbenchmarkRttMs=$RTT_MS" \
+            "-PbenchmarkSeed=$SEED"
+        env:
+          LOAD_EVENTS: ${{ inputs.load_events || '400' }}
+          REPLAY_SCALES: ${{ inputs.replay_scales || '10000,100000' }}
+          RTT_MS: ${{ inputs.rtt_ms || '20' }}
+          SEED: ${{ inputs.seed || '0' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: benchmark-reports
+          path: |
+            build/test-results/benchmarkTest/
+            build/reports/tests/benchmarkTest/
+            build/reports/benchmarkTest/
+          if-no-files-found: ignore
+          retention-days: 14

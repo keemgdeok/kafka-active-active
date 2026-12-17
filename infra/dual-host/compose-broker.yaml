@@ -1,0 +1,44 @@
+# Single-broker Kafka 4.3.2 (RF=1) Compose file for running on ONE physical host/disk.
+# Launch independently on Host A and Host B with distinct CLUSTER_ID and ADVERTISED_HOST.
+#
+# Example Host A:
+#   CLUSTER_ID=QaH9lFnjS0m1L8o7Yp3Wbg ADVERTISED_HOST=10.0.1.10 PORT=19092 \
+#     docker compose -p kaa-host-a -f infra/dual-host/compose-broker.yaml up -d --wait
+#
+# Example Host B:
+#   CLUSTER_ID=PbK8mGojT1n2M9p8Zq4Xch ADVERTISED_HOST=10.0.2.10 PORT=29092 \
+#     docker compose -p kaa-host-b -f infra/dual-host/compose-broker.yaml up -d --wait
+
+services:
+  kafka:
+    image: apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-0.0.0.0}:${PORT:-19092}:9092"
+    environment:
+      CLUSTER_ID: ${CLUSTER_ID:?Set a unique base64 UUID CLUSTER_ID for this host}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: HOST://0.0.0.0:9092,INTERNAL://0.0.0.0:19092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://${ADVERTISED_HOST:?Set reachable ADVERTISED_HOST}:${PORT:-19092},INTERNAL://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms512m -Xmx1g}
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+volumes:
+  kafka-data:

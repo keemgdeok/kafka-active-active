@@ -23,3 +23,12 @@ tasks.register<JavaExec>("runProducerExample") {
     standardInput = System.`in`
     workingDir = rootProject.projectDir
 }
+
+tasks.register<JavaExec>("runDualHostVerify") {
+    group = "application"
+    description = "Runs the dual-host external broker verification harness."
+    mainClass.set("io.github.keemgdeok.kafkaactiveactive.demo.DualHostVerifyMain")
+    classpath = sourceSets.main.get().runtimeClasspath
+    standardInput = System.`in`
+    workingDir = rootProject.projectDir
+}
