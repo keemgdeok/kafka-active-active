@@ -9,4 +9,4 @@ cleanup() {
 }
 trap cleanup EXIT
 docker compose --project-name "$demo_project" -f infra/compose.yaml up -d --wait kafka-a kafka-b
-./gradlew --no-daemon run --args="--compose-project $demo_project --count ${1:-20} --seed ${2:-0}"
+./gradlew --no-daemon :demo:run --args="--compose-project $demo_project --count ${1:-20} --seed ${2:-0}"

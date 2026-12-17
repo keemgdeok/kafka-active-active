@@ -1,0 +1,10 @@
+# This is a Gradle generated file for dependency locking.
+# Manual edits can break the build and are not advised.
+# This file is expected to be part of source control.
+# To regenerate this file, run: ./gradlew :demo:dependencies --write-locks
+at.yawk.lz4:lz4-java:1.11.4=runtimeClasspath,testRuntimeClasspath
+com.github.luben:zstd-jni:1.5.6-10=runtimeClasspath,testRuntimeClasspath
+org.apache.kafka:kafka-clients:4.3.2=compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath
+org.slf4j:slf4j-api:1.7.36=runtimeClasspath,testRuntimeClasspath
+org.xerial.snappy:snappy-java:1.1.10.11=runtimeClasspath,testRuntimeClasspath
+empty=annotationProcessor,testAnnotationProcessor
