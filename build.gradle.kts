@@ -1,44 +1,119 @@
 import java.time.Duration
+import java.util.jar.JarFile
 
 plugins {
     `java-library`
     `maven-publish`
-    application
     signing
 }
 
-application {
-    mainClass.set("io.github.keemgdeok.kafkaactiveactive.demo.DemoMain")
-}
-
-tasks.register<JavaExec>("runProducerExample") {
-    group = "application"
-    description = "Runs the producer example with an opt-in replication role."
-    mainClass.set("io.github.keemgdeok.kafkaactiveactive.demo.ProducerExample")
-    classpath = sourceSets.main.get().runtimeClasspath
-    standardInput = System.`in`
-}
-
-group = "io.github.keemgdeok"
 val releaseVersion = providers.gradleProperty("releaseVersion")
-version = releaseVersion.getOrElse("0.1.0-SNAPSHOT")
 
-repositories {
-    mavenCentral()
+allprojects {
+    group = "io.github.keemgdeok"
+    version = releaseVersion.getOrElse("0.1.0-SNAPSHOT")
+
+    repositories {
+        mavenCentral()
+    }
+
+    plugins.withType<JavaPlugin> {
+        extensions.configure<JavaPluginExtension> {
+            toolchain.languageVersion.set(JavaLanguageVersion.of(21))
+        }
+        tasks.withType<JavaCompile>().configureEach {
+            options.encoding = "UTF-8"
+            options.release.set(21)
+            options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
+        }
+        tasks.withType<Test>().configureEach {
+            useJUnitPlatform()
+            maxParallelForks = 1
+            environment("TESTCONTAINERS_RYUK_CONTAINER_IMAGE", "testcontainers/ryuk@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0")
+            environment("TESTCONTAINERS_TINYIMAGE_CONTAINER_IMAGE", "alpine@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989")
+            testLogging {
+                events("passed", "skipped", "failed")
+                exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+            }
+        }
+    }
+
+    dependencyLocking {
+        lockAllConfigurations()
+    }
 }
 
 java {
-    toolchain.languageVersion.set(JavaLanguageVersion.of(21))
     withSourcesJar()
     withJavadocJar()
 }
 
 tasks.jar {
     from("LICENSE") { into("META-INF") }
+    manifest {
+        attributes("Automatic-Module-Name" to "io.github.keemgdeok.kafkaactiveactive")
+    }
+}
+
+tasks.named<Jar>("sourcesJar") {
+    includeEmptyDirs = false
 }
 
 tasks.javadoc {
+    exclude("**/internal/**")
     (options as StandardJavadocDocletOptions).addBooleanOption("Xdoclint:all,-missing", true)
+}
+
+val verifySdkJar = tasks.register("verifySdkJar") {
+    group = "verification"
+    description = "Verifies that the published SDK artifacts exclude demo and verification classes and include module metadata."
+    dependsOn(tasks.jar, tasks.named("sourcesJar"), tasks.named("javadocJar"))
+    val jarFile = tasks.jar.flatMap { it.archiveFile }
+    val sourcesFile = tasks.named<Jar>("sourcesJar").flatMap { it.archiveFile }
+    val javadocFile = tasks.named<Jar>("javadocJar").flatMap { it.archiveFile }
+    inputs.files(jarFile, sourcesFile, javadocFile)
+    doLast {
+        JarFile(jarFile.get().asFile).use { jar ->
+            val manifest = checkNotNull(jar.manifest) { "SDK JAR is missing META-INF/MANIFEST.MF" }
+            check(manifest.mainAttributes.getValue("Automatic-Module-Name") == "io.github.keemgdeok.kafkaactiveactive") {
+                "SDK JAR is missing Automatic-Module-Name"
+            }
+            check(jar.getJarEntry("META-INF/LICENSE") != null) { "SDK JAR is missing META-INF/LICENSE" }
+            val forbidden = jar.entries().asSequence()
+                .map { it.name }
+                .filter {
+                    it.startsWith("io/github/keemgdeok/kafkaactiveactive/demo/") ||
+                        it.startsWith("io/github/keemgdeok/kafkaactiveactive/verification/")
+                }
+                .toList()
+            check(forbidden.isEmpty()) { "SDK JAR contains non-SDK entries: $forbidden" }
+        }
+        JarFile(sourcesFile.get().asFile).use { jar ->
+            val forbidden = jar.entries().asSequence()
+                .map { it.name }
+                .filter {
+                    it.startsWith("io/github/keemgdeok/kafkaactiveactive/demo/") ||
+                        it.startsWith("io/github/keemgdeok/kafkaactiveactive/verification/")
+                }
+                .toList()
+            check(forbidden.isEmpty()) { "SDK sources JAR contains non-SDK entries: $forbidden" }
+        }
+        JarFile(javadocFile.get().asFile).use { jar ->
+            val forbidden = jar.entries().asSequence()
+                .map { it.name }
+                .filter {
+                    it.startsWith("io/github/keemgdeok/kafkaactiveactive/demo/") ||
+                        it.startsWith("io/github/keemgdeok/kafkaactiveactive/verification/") ||
+                        it.startsWith("io/github/keemgdeok/kafkaactiveactive/internal/")
+                }
+                .toList()
+            check(forbidden.isEmpty()) { "SDK javadoc JAR contains non-public entries: $forbidden" }
+        }
+    }
+}
+
+tasks.check {
+    dependsOn(verifySdkJar)
 }
 
 val stagingRepository = layout.buildDirectory.dir("maven-staging")
@@ -127,29 +202,14 @@ dependencies {
     testRuntimeOnly("org.slf4j:slf4j-simple:2.0.17")
 
     add(integrationTest.implementationConfigurationName, sourceSets.main.get().output)
+    add(integrationTest.implementationConfigurationName, project(":verification"))
+    add(integrationTest.implementationConfigurationName, project(":demo"))
     add(integrationTest.implementationConfigurationName, platform("org.testcontainers:testcontainers-bom:2.0.5"))
     add(integrationTest.implementationConfigurationName, "org.testcontainers:testcontainers-kafka")
     add(integrationTest.implementationConfigurationName, "org.testcontainers:testcontainers-junit-jupiter")
     add(faultTest.implementationConfigurationName, integrationTest.output)
     add(faultTest.implementationConfigurationName, "org.testcontainers:testcontainers-toxiproxy:2.0.5")
     add(baselineTest.implementationConfigurationName, integrationTest.output)
-}
-
-tasks.withType<JavaCompile>().configureEach {
-    options.encoding = "UTF-8"
-    options.release.set(21)
-    options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
-}
-
-tasks.withType<Test>().configureEach {
-    useJUnitPlatform()
-    maxParallelForks = 1
-    environment("TESTCONTAINERS_RYUK_CONTAINER_IMAGE", "testcontainers/ryuk@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0")
-    environment("TESTCONTAINERS_TINYIMAGE_CONTAINER_IMAGE", "alpine@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989")
-    testLogging {
-        events("passed", "skipped", "failed")
-        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
-    }
 }
 
 tasks.register<Test>("integrationTest") {
@@ -183,10 +243,6 @@ tasks.register<Test>("baselineTest") {
     shouldRunAfter(tasks.named("faultTest"))
     timeout.set(Duration.ofMinutes(10))
     outputs.upToDateWhen { false }
-}
-
-dependencyLocking {
-    lockAllConfigurations()
 }
 
 tasks.wrapper {

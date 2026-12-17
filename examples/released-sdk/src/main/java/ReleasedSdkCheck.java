@@ -13,18 +13,28 @@ import io.github.keemgdeok.kafkaactiveactive.repair.RepairException;
 import io.github.keemgdeok.kafkaactiveactive.repair.RepairService;
 import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationConfig;
 import io.github.keemgdeok.kafkaactiveactive.replication.ReplicationService;
-import io.github.keemgdeok.kafkaactiveactive.verification.EventAudit;
-import io.github.keemgdeok.kafkaactiveactive.verification.JsonlEvidence;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 
+import java.io.IOException;
+import java.io.PrintWriter;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -120,7 +130,7 @@ public final class ReleasedSdkCheck {
                 await("healthy replication caught up", Duration.ofSeconds(60), () ->
                         replication.status().bToA().replicatedRecords() >= 1 + count / 2
                                 && replication.status().aToB().replicatedRecords() >= (count + 1) / 2);
-                var before = EventAudit.read(A, List.of(topic), expected.subList(0, 1 + count));
+                var before = readAudit(A, topic, expected.subList(0, 1 + count));
                 before.requireComplete();
                 long copiesBeforeOutage = replication.status().bToA().replicatedRecords();
 
@@ -248,12 +258,100 @@ public final class ReleasedSdkCheck {
     }
 
     private static void audit(String broker, Map<String, Object> cluster, String topic,
-                              List<Event> expected, JsonlEvidence evidence) throws Exception {
-        var report = EventAudit.read(cluster, List.of(topic), expected);
+                              List<Event> expected, JsonlEvidence evidence) {
+        var report = readAudit(cluster, topic, expected);
         report.requireComplete();
         evidence.record("audit", Map.of("broker", broker, "unique_events", report.uniqueEvents(),
                 "physical_records", report.physicalRecords(), "missing", report.missingIds().size(),
                 "unexpected", report.unexpectedIds().size(), "payload_conflicts", report.payloadConflicts()));
+    }
+
+    private static AuditReport readAudit(Map<String, Object> cluster, String topic, List<Event> expected) {
+        var properties = new HashMap<String, Object>(cluster);
+        properties.put("key.deserializer", ByteArrayDeserializer.class.getName());
+        properties.put("value.deserializer", ByteArrayDeserializer.class.getName());
+        properties.put("enable.auto.commit", false);
+        properties.put("isolation.level", "read_committed");
+        properties.put("auto.offset.reset", "none");
+        properties.put("default.api.timeout.ms", 10_000);
+        Map<String, Event> byId = expected.stream().collect(Collectors.toMap(Event::eventId, Function.identity()));
+        Set<String> seen = new HashSet<>();
+        Set<String> unexpected = new HashSet<>();
+        long physical = 0;
+        long conflicts = 0;
+        try (var consumer = new KafkaConsumer<byte[], byte[]>(properties)) {
+            var partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
+            consumer.assign(partitions);
+            consumer.seekToBeginning(partitions);
+            var ends = consumer.endOffsets(partitions, Duration.ofSeconds(10));
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (partitions.stream().anyMatch(p -> consumer.position(p) < ends.get(p))) {
+                check(System.nanoTime() < deadline, "audit did not reach finite log boundary");
+                for (var record : consumer.poll(POLL)) {
+                    if (record.offset() >= ends.get(new TopicPartition(record.topic(), record.partition()))) continue;
+                    physical++;
+                    var idHeader = record.headers().lastHeader("kaa.event.id");
+                    check(idHeader != null && idHeader.value() != null, "missing kaa.event.id header");
+                    String id = new String(idHeader.value(), StandardCharsets.UTF_8);
+                    Event event = byId.get(id);
+                    if (event == null) {
+                        unexpected.add(id);
+                        continue;
+                    }
+                    if (!Arrays.equals(event.payload(), record.value())
+                            || !Arrays.equals(event.key().getBytes(StandardCharsets.UTF_8), record.key())
+                            || event.partition() != record.partition()) {
+                        conflicts++;
+                    }
+                    seen.add(id);
+                }
+            }
+        }
+        var missing = new HashSet<>(byId.keySet());
+        missing.removeAll(seen);
+        return new AuditReport(physical, seen.size(), Set.copyOf(missing), Set.copyOf(unexpected), conflicts);
+    }
+
+    private record AuditReport(long physicalRecords, int uniqueEvents, Set<String> missingIds,
+                               Set<String> unexpectedIds, long payloadConflicts) {
+        void requireComplete() {
+            check(missingIds.isEmpty() && unexpectedIds.isEmpty() && payloadConflicts == 0,
+                    "event audit failed: " + this);
+        }
+    }
+
+    private static final class JsonlEvidence implements AutoCloseable {
+        private final PrintWriter output;
+
+        JsonlEvidence(Path file) throws IOException {
+            Path parent = file.toAbsolutePath().getParent();
+            if (parent != null) Files.createDirectories(parent);
+            output = new PrintWriter(Files.newBufferedWriter(file));
+        }
+
+        synchronized void record(String type, Map<String, ?> fields) {
+            var line = new StringBuilder("{\"time\":").append(quote(Instant.now().toString()))
+                    .append(",\"type\":").append(quote(type));
+            fields.forEach((key, value) -> line.append(',').append(quote(key)).append(':')
+                    .append(value instanceof Number || value instanceof Boolean ? value : quote(String.valueOf(value))));
+            line.append('}');
+            output.println(line);
+            output.flush();
+            check(!output.checkError(), "diagnostic evidence write failed");
+            System.out.println(line);
+        }
+
+        private static String quote(String value) {
+            var escaped = new StringBuilder("\"");
+            for (char ch : value.toCharArray()) {
+                if (ch == '"' || ch == '\\') escaped.append('\\').append(ch);
+                else if (ch < 32) escaped.append(String.format("\\u%04x", (int) ch));
+                else escaped.append(ch);
+            }
+            return escaped.append('"').toString();
+        }
+
+        @Override public synchronized void close() { output.close(); }
     }
 
     private static void checkLimits(ConsumerSettings settings) {

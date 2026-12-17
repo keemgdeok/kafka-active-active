@@ -88,7 +88,7 @@ Paste a tab-separated event into either terminal. Use a distinct ID for each new
 order-002	customer-42	hello
 ```
 
-`replication=true` shows the configured role. `ReplicationService.status()` reports both directions. End input with Ctrl+D and wait for the owner to exit before starting its replacement. [Producer example](src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/ProducerExample.java)
+`replication=true` shows the configured role. `ReplicationService.status()` reports both directions. End input with Ctrl+D and wait for the owner to exit before starting its replacement. [Producer example](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/ProducerExample.java)
 
 <details>
 <summary>Java example with publishing, replication, and consumption</summary>
@@ -194,7 +194,7 @@ Consumer commits are per partition. `CONFIRMED` verifies newly completed IDs on 
 
 `RepairService.runOnce()` fills missing copies within a captured log boundary. [RepairService](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairService.java)
 
-For a manual switch, stop all source consumers and keep them stopped. With both Kafka deployments reachable, use `GroupTransition.prepare()` to recover data and completion history, then call `startTarget()`. Each Kafka keeps its own offsets. The target uses the recovered completion history to skip completed events. [Transition example](src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
+For a manual switch, stop all source consumers and keep them stopped. With both Kafka deployments reachable, use `GroupTransition.prepare()` to recover data and completion history, then call `startTarget()`. Each Kafka keeps its own offsets. The target uses the recovered completion history to skip completed events. [Transition example](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
 During preparation, data repair scans both event logs from offset 0 up to the captured boundaries. It has a 5-minute deadline and an index limit of 1,000,000 unique event IDs or an estimated 256 MiB, whichever is reached first. If data repair exceeds a limit, preparation fails before the target consumer starts. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 

@@ -88,7 +88,7 @@ KAA_REPLICATION_ENABLED=false ./gradlew --no-daemon runProducerExample
 order-002	customer-42	hello
 ```
 
-`replication=true`는 설정된 역할이다. 양방향 상태는 `ReplicationService.status()`로 확인한다. Ctrl+D로 입력을 끝내고 기존 담당 프로세스가 종료된 뒤 교체한다. [발행 예제](src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/ProducerExample.java)
+`replication=true`는 설정된 역할이다. 양방향 상태는 `ReplicationService.status()`로 확인한다. Ctrl+D로 입력을 끝내고 기존 담당 프로세스가 종료된 뒤 교체한다. [발행 예제](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/ProducerExample.java)
 
 <details>
 <summary>발행·복제·소비 Java 예제</summary>
@@ -194,7 +194,7 @@ docker compose -f infra/compose.yaml down
 
 `RepairService.runOnce()`는 캡처한 로그 범위의 누락 사본을 보충한다. [RepairService](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairService.java)
 
-수동 전환 시 기존 Consumer를 모두 종료하고 중지 상태를 유지한다. 양쪽 Kafka에 접근할 수 있을 때 `GroupTransition.prepare()`로 데이터와 완료 이력을 복구한 뒤 `startTarget()`을 호출한다. Offset은 각 Kafka에서 따로 관리한다. 전환 대상은 복구한 완료 이력으로 이미 처리한 이벤트를 건너뛴다. [전환 예제](src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
+수동 전환 시 기존 Consumer를 모두 종료하고 중지 상태를 유지한다. 양쪽 Kafka에 접근할 수 있을 때 `GroupTransition.prepare()`로 데이터와 완료 이력을 복구한 뒤 `startTarget()`을 호출한다. Offset은 각 Kafka에서 따로 관리한다. 전환 대상은 복구한 완료 이력으로 이미 처리한 이벤트를 건너뛴다. [전환 예제](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
 전환 준비 중 데이터 복구는 양쪽 이벤트 로그를 offset 0부터 캡처한 경계까지 스캔한다. 제한 시간은 5분이며, 인덱스 한도는 고유 이벤트 ID 100만 개와 추정 크기 256 MiB 중 먼저 도달하는 값이다. 데이터 복구가 한도를 넘으면 준비가 실패하고 대상 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
