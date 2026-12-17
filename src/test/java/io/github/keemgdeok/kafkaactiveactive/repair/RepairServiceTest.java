@@ -1,5 +1,6 @@
 package io.github.keemgdeok.kafkaactiveactive.repair;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -20,8 +21,10 @@ import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.Test;
+import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
 import io.github.keemgdeok.kafkaactiveactive.publish.RoutedKafkaPublisher;
 import io.github.keemgdeok.kafkaactiveactive.publish.Event;
+import io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode;
 
 class RepairServiceTest {
     private final AtomicLong clock = new AtomicLong();
@@ -414,6 +417,84 @@ class RepairServiceTest {
         assertEquals(List.of("completed:events:1", "failed:events:INVALID_TOPOLOGY"), events);
     }
 
+    @Test
+    void finiteRetentionIncrementalRepairAdvancesWatermarksAllowsDeletedPrefixAndAvoidsPingPong() {
+        var finiteConfig = RepairConfig.defaults("events").withRetentionMode(RetentionMode.FINITE_WINDOW);
+        FakeLog left = new FakeLog("cluster-a");
+        FakeLog right = new FakeLog("cluster-b");
+        left.addRaw("evt-a1", "kafka", "payload-a1");
+        right.addRaw("evt-b1", "hello", "payload-b1");
+
+        try (var repair = new RepairService(finiteConfig, d -> left, d -> right, System::nanoTime)) {
+            var r1 = repair.runOnce();
+            assertEquals(1, r1.copiedToA());
+            assertEquals(1, r1.copiedToB());
+            assertEquals(2, left.watermarks.size());
+            assertEquals(2, right.watermarks.size());
+
+            // Run 2 sees the REPLICA copies written in Run 1: must NOT ping-pong them back and advances watermarks to (1, 1).
+            var r2 = repair.runOnce();
+            assertEquals(0, r2.copiedToA());
+            assertEquals(0, r2.copiedToB());
+
+            // Simulate retention deleting converged prefix [0, 1) on both sides (beginning=1 <= W=1).
+            left.beginning = 1;
+            right.beginning = 1;
+            left.addRaw("evt-a2", "kafka", "payload-a2");
+
+            var r3 = repair.runOnce();
+            assertEquals(1, r3.uniqueEvents());
+            assertEquals(0, r3.copiedToA());
+            assertEquals(1, r3.copiedToB());
+
+            var r4 = repair.runOnce();
+            assertEquals(0, r4.copiedToA());
+            assertEquals(0, r4.copiedToB());
+        }
+    }
+
+    @Test
+    void finiteRetentionFailsClosedOnUnverifiedPrefixDeletionAndResetsOnTopicRecreation() {
+        var finiteConfig = RepairConfig.defaults("events").withRetentionMode(RetentionMode.FINITE_WINDOW);
+        FakeLog left = new FakeLog("cluster-a");
+        FakeLog right = new FakeLog("cluster-b");
+        left.addRaw("evt-1", "kafka", "p1");
+
+        try (var repair = new RepairService(finiteConfig, d -> left, d -> right, System::nanoTime)) {
+            repair.runOnce();
+            repair.runOnce();
+            left.addRaw("evt-2", "kafka", "p2");
+            left.beginning = 2;
+            var failure = assertThrows(RepairException.class, repair::runOnce);
+            assertEquals(RepairException.Reason.LOG_CHANGED, failure.reason());
+        }
+
+        // Partial watermark (only left persisted, right absent) conservatively treats start as 0.
+        FakeLog aLog = new FakeLog("cluster-a");
+        FakeLog bLog = new FakeLog("cluster-b");
+        aLog.addRaw("evt-1", "kafka", "p1");
+        try (var repair = new RepairService(finiteConfig, d -> aLog, d -> bLog, System::nanoTime)) {
+            repair.runOnce();
+            repair.runOnce();
+            bLog.watermarks.clear();
+            aLog.beginning = 1;
+            var failure = assertThrows(RepairException.class, repair::runOnce);
+            assertEquals(RepairException.Reason.LOG_CHANGED, failure.reason());
+        }
+
+        var bA = aLog.capture();
+        var bB = bLog.capture();
+        var wmAB = RepairWatermark.of(bA, bB, 0, 1234L);
+        var wmBA = RepairWatermark.of(bB, bA, 0, 1234L);
+        assertArrayEquals(wmAB.record("wm").key(), wmBA.record("wm").key());
+        var rec = wmAB.record("wm");
+        var decoded = RepairWatermark.decodeIfMatching(
+                new ConsumerRecord<>(rec.topic(), rec.partition(), 0, rec.key(), rec.value()), bB, bA, 2);
+        assertEquals(wmAB, decoded);
+        assertThrows(RepairException.class, () -> RepairWatermark.decodeIfMatching(
+                new ConsumerRecord<>(rec.topic(), rec.partition(), 0, rec.key(), null), bA, bB, 2));
+    }
+
     private static String keyForPartition(int target, int count) {
         for (int i = 0; i < 200; i++) {
             String candidate = "k-" + i;
@@ -427,6 +508,7 @@ class RepairServiceTest {
     private static final class FakeLog implements RepairLog {
         private final List<ConsumerRecord<byte[], byte[]>> records = new ArrayList<>();
         private final List<Integer> batchSizes = new ArrayList<>();
+        private final Map<Integer, RepairWatermark> watermarks = new java.util.HashMap<>();
         private final int partitionCount;
         private String clusterId;
         private String topicId;
@@ -505,14 +587,55 @@ class RepairServiceTest {
             RepairLog.super.appendBatch(batch, onAcked);
         }
 
+        private ConsumerRecord<byte[], byte[]> addRaw(String id, String key, String payload) {
+            int partition = new Event(id, key, new byte[0]).partition(partitionCount);
+            long offset = records.stream().filter(record -> record.partition() == partition).count();
+            var raw = EventCodec.raw("events", new Event(id, key, payload.getBytes(StandardCharsets.UTF_8)),
+                    java.util.UUID.randomUUID(), partitionCount);
+            var record = new ConsumerRecord<>("events", partition, offset, raw.key(), raw.value());
+            raw.headers().forEach(record.headers()::add);
+            records.add(record);
+            return record;
+        }
+
+        private ConsumerRecord<byte[], byte[]> addReplica(ConsumerRecord<byte[], byte[]> source) {
+            var replica = EventCodec.replica("events", source, 900_000, partitionCount);
+            long offset = records.stream().filter(record -> record.partition() == replica.partition()).count();
+            var record = new ConsumerRecord<>("events", replica.partition(), offset, replica.key(), replica.value());
+            replica.headers().forEach(record.headers()::add);
+            records.add(record);
+            return record;
+        }
+
+        @Override
+        public Map<Integer, RepairWatermark> readWatermarks(RepairReport.LogBoundary local,
+                                                            RepairReport.LogBoundary peer) {
+            var matched = new java.util.HashMap<Integer, RepairWatermark>();
+            for (var wm : watermarks.values()) {
+                var rec = wm.record("wm");
+                var decoded = RepairWatermark.decodeIfMatching(
+                        new ConsumerRecord<>(rec.topic(), rec.partition(), 0, rec.key(), rec.value()),
+                        local, peer, partitionCount);
+                if (decoded != null) {
+                    matched.put(decoded.partition(), decoded);
+                }
+            }
+            return matched;
+        }
+
+        @Override
+        public void writeWatermarks(List<RepairWatermark> next) {
+            for (var wm : next) {
+                watermarks.put(wm.partition(), wm);
+            }
+        }
+
         @Override
         public void append(ConsumerRecord<byte[], byte[]> record) {
             if (++appends == failAppendAt) {
                 throw new IllegalStateException("injected append failure");
             }
-            add(new String(record.headers().lastHeader(RoutedKafkaPublisher.EVENT_ID_HEADER).value(),
-                    StandardCharsets.UTF_8), new String(record.key(), StandardCharsets.UTF_8),
-                    new String(record.value(), StandardCharsets.UTF_8));
+            addReplica(record);
         }
 
         @Override

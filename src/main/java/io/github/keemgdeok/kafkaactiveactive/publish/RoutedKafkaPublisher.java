@@ -145,7 +145,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
     static ReplicationConfig readerConfig(PublishConfig config) {
         var defaults = ReplicationConfig.defaults(config.topic());
         return new ReplicationConfig(defaults.topic(), defaults.operationTimeout(), defaults.maxBatchRecords(),
-                config.maxEventBytes(), defaults.closeTimeout());
+                config.maxEventBytes(), defaults.closeTimeout(), config.retentionMode());
     }
 
     private static void closeAfterFailedOpen(Runnable close, RuntimeException failure) {

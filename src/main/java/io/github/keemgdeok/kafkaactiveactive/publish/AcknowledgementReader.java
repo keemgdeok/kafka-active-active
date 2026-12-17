@@ -126,8 +126,9 @@ final class AcknowledgementReader {
         long end = KafkaAccess.deadline(config.operationTimeout());
         var pendingSource = sourceAccess.beginIdentities(
                 List.of(config.topic(), config.confirmationTopic()),
-                fullBusinessChecks ? config.topic() : null, expectedPartitionCount);
-        var pendingTarget = targetAccess.beginIdentity(config.topic(), fullBusinessChecks, expectedPartitionCount);
+                fullBusinessChecks ? config.topic() : null, expectedPartitionCount, config.retentionMode());
+        var pendingTarget = targetAccess.beginIdentity(config.topic(), fullBusinessChecks,
+                expectedPartitionCount, config.retentionMode());
         var sourceTopics = pendingSource.finishAllTopics(end);
         var targetTopic = pendingTarget.finishTopic(end);
         var sourceTopic = sourceTopics.get(config.topic());

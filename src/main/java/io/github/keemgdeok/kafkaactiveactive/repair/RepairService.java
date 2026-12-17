@@ -19,6 +19,7 @@ import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import io.github.keemgdeok.kafkaactiveactive.internal.KafkaAccess;
 import io.github.keemgdeok.kafkaactiveactive.internal.MetricsDispatch;
 import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
+import io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
 /**
@@ -116,10 +117,11 @@ public final class RepairService implements AutoCloseable {
             var deadline = new RepairLog.Deadline(config.runTimeout(), clock, closed::get);
             RepairReport report;
             try (RepairLog a = openA.apply(deadline); RepairLog b = openB.apply(deadline)) {
+                boolean finite = config.retentionMode() == RetentionMode.FINITE_WINDOW;
                 var initialA = a.capture();
                 var initialB = b.capture();
-                requireRetainedBeginning(initialA);
-                requireRetainedBeginning(initialB);
+                requireRetainedBeginning(initialA, finite);
+                requireRetainedBeginning(initialB, finite);
                 LOG.log(System.Logger.Level.INFO, "repair {0} initial A={1}, B={2}", runId, initialA, initialB);
                 if (initialA.clusterId().equals(initialB.clusterId())) {
                     throw new RepairException(RepairException.Reason.INVALID_TOPOLOGY,
@@ -131,30 +133,51 @@ public final class RepairService implements AutoCloseable {
                                     + initialA.partitions().size() + " vs " + initialB.partitions().size());
                 }
                 int partitionCount = initialA.partitions().size();
-                Map<Integer, Long> startOffsets = zeros(partitionCount);
+                Map<Integer, Long> startA;
+                Map<Integer, Long> startB;
+                if (finite) {
+                    var wmA = a.readWatermarks(initialA, initialB);
+                    var wmB = b.readWatermarks(initialB, initialA);
+                    startA = verifiedStarts(initialA, wmA, wmB, partitionCount);
+                    startB = verifiedStarts(initialB, wmA, wmB, partitionCount);
+                    verifyWithinWatermarks(initialA, startA, "A");
+                    verifyWithinWatermarks(initialB, startB, "B");
+                } else {
+                    startA = zeros(partitionCount);
+                    startB = zeros(partitionCount);
+                }
                 RepairIndex index = new RepairIndex(config, partitionCount);
-                scan(a, initialA, startOffsets, index, 0, deadline);
-                scan(b, initialB, startOffsets, index, 1, deadline);
+                scan(a, initialA, startA, finite ? startA : null, index, 0, deadline);
+                scan(b, initialB, startB, finite ? startB : null, index, 1, deadline);
 
                 var boundaryA = a.capture();
                 var boundaryB = b.capture();
-                initialA.requireContinuation(boundaryA);
-                initialB.requireContinuation(boundaryB);
+                initialA.requireContinuation(boundaryA, finite ? startA : null);
+                initialB.requireContinuation(boundaryB, finite ? startB : null);
                 LOG.log(System.Logger.Level.INFO, "repair {0} finite boundary A={1}, B={2}", runId, boundaryA, boundaryB);
-                scan(a, boundaryA, ends(initialA), index, 0, deadline);
-                scan(b, boundaryB, ends(initialB), index, 1, deadline);
-                a.verify(boundaryA);
-                b.verify(boundaryB);
+                scan(a, boundaryA, ends(initialA), finite ? startA : null, index, 0, deadline);
+                scan(b, boundaryB, ends(initialB), finite ? startB : null, index, 1, deadline);
+                a.verify(boundaryA, finite ? startA : null);
+                b.verify(boundaryB, finite ? startB : null);
 
                 if (index.hasMissingOn(1)) {
-                    copyMissingRecords(a, b, boundaryA, index, 0, copied, deadline);
+                    copyMissingRecords(a, b, boundaryA, startA, startB, index, 0, copied, deadline);
                 }
                 if (index.hasMissingOn(0)) {
-                    copyMissingRecords(b, a, boundaryB, index, 1, copied, deadline);
+                    copyMissingRecords(b, a, boundaryB, startB, startA, index, 1, copied, deadline);
                 }
-                index.requireFullyCopied();
-                a.verify(boundaryA);
-                b.verify(boundaryB);
+                index.requireFullyCopied(finite ? startA : null, finite ? startB : null);
+                a.verify(boundaryA, finite ? startA : null);
+                b.verify(boundaryB, finite ? startB : null);
+                if (finite) {
+                    long nowMillis = Instant.now().toEpochMilli();
+                    var nextWatermarks = new ArrayList<RepairWatermark>(partitionCount);
+                    for (int partition = 0; partition < partitionCount; partition++) {
+                        nextWatermarks.add(RepairWatermark.of(boundaryA, boundaryB, partition, nowMillis));
+                    }
+                    a.writeWatermarks(nextWatermarks);
+                    b.writeWatermarks(nextWatermarks);
+                }
                 deadline.remaining();
                 report = new RepairReport(runId, startedAt, Instant.now(), boundaryA, boundaryB,
                         index.size(), index.records(), index.bytes(), copied[0], copied[1]);
@@ -180,6 +203,41 @@ public final class RepairService implements AutoCloseable {
         }
     }
 
+    private static Map<Integer, Long> verifiedStarts(RepairReport.LogBoundary side,
+                                                     Map<Integer, RepairWatermark> wmA,
+                                                     Map<Integer, RepairWatermark> wmB,
+                                                     int partitionCount) {
+        var starts = new java.util.HashMap<Integer, Long>(partitionCount);
+        for (int partition = 0; partition < partitionCount; partition++) {
+            var a = wmA.get(partition);
+            var b = wmB.get(partition);
+            long verified = (a != null && b != null)
+                    ? Math.min(a.endFor(side), b.endFor(side))
+                    : 0L;
+            starts.put(partition, verified);
+        }
+        return Map.copyOf(starts);
+    }
+
+    private static void verifyWithinWatermarks(RepairReport.LogBoundary boundary,
+                                               Map<Integer, Long> starts, String label) {
+        for (var entry : boundary.partitions().entrySet()) {
+            int partition = entry.getKey();
+            var bounds = entry.getValue();
+            long start = starts.get(partition);
+            if (bounds.beginning() > start) {
+                throw new RepairException(RepairException.Reason.LOG_CHANGED,
+                        "cluster " + label + " partition " + partition + " beginning offset "
+                                + bounds.beginning() + " exceeds verified watermark " + start);
+            }
+            if (start > bounds.end()) {
+                throw new RepairException(RepairException.Reason.LOG_CHANGED,
+                        "cluster " + label + " partition " + partition + " verified watermark "
+                                + start + " exceeds log end " + bounds.end());
+            }
+        }
+    }
+
     private static Map<Integer, Long> zeros(int partitionCount) {
         var offsets = new java.util.HashMap<Integer, Long>(partitionCount);
         for (int partition = 0; partition < partitionCount; partition++) {
@@ -194,7 +252,7 @@ public final class RepairService implements AutoCloseable {
         return Map.copyOf(offsets);
     }
 
-    private static void requireRetainedBeginning(RepairReport.LogBoundary boundary) {
+    private static void requireRetainedBeginning(RepairReport.LogBoundary boundary, boolean finite) {
         int count = boundary.partitions().size();
         if (!EventConstraints.isValidPartitionCount(count)
                 || !boundary.partitions().keySet().equals(EventConstraints.partitionIds(count))) {
@@ -202,23 +260,26 @@ public final class RepairService implements AutoCloseable {
                     "expected an even number (2.." + EventConstraints.MAX_PARTITION_COUNT
                             + ") of contiguous partitions starting at 0");
         }
-        if (boundary.partitions().values().stream().anyMatch(p -> p.beginning() != 0
-                || p.end() < 0 || p.leaderEpoch() < 0)) {
+        if (boundary.partitions().values().stream().anyMatch(p ->
+                (!finite && p.beginning() != 0) || p.beginning() < 0
+                        || p.end() < p.beginning() || p.leaderEpoch() < 0)) {
             throw new RepairException(RepairException.Reason.LOG_CHANGED, "retained beginning or epoch is unavailable");
         }
     }
 
     private static void scan(RepairLog log, RepairReport.LogBoundary boundary, Map<Integer, Long> from,
-                             RepairIndex index, int side, RepairLog.Deadline deadline) {
+                             Map<Integer, Long> verifiedStarts, RepairIndex index, int side,
+                             RepairLog.Deadline deadline) {
         log.scan(boundary, from, record -> {
             deadline.remaining();
             index.add(record, side);
         });
-        log.verify(boundary);
+        log.verify(boundary, verifiedStarts);
     }
 
     private static void copyMissingRecords(RepairLog source, RepairLog target, RepairReport.LogBoundary boundary,
-                             RepairIndex index, int side, long[] copied, RepairLog.Deadline deadline) {
+                                           Map<Integer, Long> sourceStarts, Map<Integer, Long> targetStarts,
+                                           RepairIndex index, int side, long[] copied, RepairLog.Deadline deadline) {
         var pending = new ArrayList<ConsumerRecord<byte[], byte[]>>(COPY_BATCH_RECORDS);
         var queued = new HashSet<String>();
         long[] pendingBytes = new long[1];
@@ -232,9 +293,10 @@ public final class RepairService implements AutoCloseable {
             queued.clear();
             pendingBytes[0] = 0;
         };
-        source.scan(boundary, zeros(boundary.partitions().size()), record -> {
+        source.scan(boundary, sourceStarts, record -> {
             deadline.remaining();
-            String id = index.missingIdOnOtherSide(record, side);
+            String id = index.missingIdOnOtherSide(record, side,
+                    targetStarts.getOrDefault(record.partition(), 0L));
             if (id != null && !queued.contains(id)) {
                 long bytes = (long) record.key().length + record.value().length + EventConstraints.RECORD_OVERHEAD_BYTES;
                 if (!pending.isEmpty() && (pending.size() >= COPY_BATCH_RECORDS
