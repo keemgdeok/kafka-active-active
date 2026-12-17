@@ -308,4 +308,37 @@ class CompletionMarkerTest {
         conflicting.add(reusedOld, 1);
         assertThrows(IllegalStateException.class, conflicting::verifyCrossClusterConsistency);
     }
+
+    @Test void computeResumeOffsetsPreservesZeroForInfiniteAndBoundsFiniteRetentionPartitions() {
+        var boundary = new io.github.keemgdeok.kafkaactiveactive.repair.RepairReport.LogBoundary(
+                "cluster-b", "topic-b", java.util.Map.of(
+                        0, new io.github.keemgdeok.kafkaactiveactive.repair.RepairReport.PartitionBoundary(10L, 25L, 1),
+                        1, new io.github.keemgdeok.kafkaactiveactive.repair.RepairReport.PartitionBoundary(20L, 40L, 1),
+                        2, new io.github.keemgdeok.kafkaactiveactive.repair.RepairReport.PartitionBoundary(5L, 15L, 1),
+                        3, new io.github.keemgdeok.kafkaactiveactive.repair.RepairReport.PartitionBoundary(0L, 10L, 1)));
+        String expectedMeta = "kaa-ledger=ledger-b;input=topic-b";
+
+        // Default infinite mode always resets all partitions to 0.
+        assertEquals(java.util.Map.of(0, 0L, 1, 0L, 2, 0L, 3, 0L),
+                CompletionLedger.computeResumeOffsets(4, false, expectedMeta, boundary, java.util.Map.of()));
+
+        // Finite mode with no prior committed offsets starts at each partition's retained beginning.
+        assertEquals(java.util.Map.of(0, 10L, 1, 20L, 2, 5L, 3, 0L),
+                CompletionLedger.computeResumeOffsets(4, true, expectedMeta, boundary, java.util.Map.of()));
+
+        // Finite mode uses max(beginning, committed) when metadata matches, ignores stale metadata.
+        var existing = java.util.Map.of(
+                0, new org.apache.kafka.clients.consumer.OffsetAndMetadata(18L, expectedMeta),
+                1, new org.apache.kafka.clients.consumer.OffsetAndMetadata(12L, expectedMeta),
+                2, new org.apache.kafka.clients.consumer.OffsetAndMetadata(14L, "kaa-ledger=old;input=topic-b"),
+                3, new org.apache.kafka.clients.consumer.OffsetAndMetadata(10L, expectedMeta));
+        assertEquals(java.util.Map.of(0, 18L, 1, 20L, 2, 5L, 3, 10L),
+                CompletionLedger.computeResumeOffsets(4, true, expectedMeta, boundary, existing));
+
+        // Matching committed offset past log end fails closed.
+        var pastEnd = java.util.Map.of(
+                0, new org.apache.kafka.clients.consumer.OffsetAndMetadata(26L, expectedMeta));
+        assertThrows(IllegalStateException.class,
+                () -> CompletionLedger.computeResumeOffsets(4, true, expectedMeta, boundary, pastEnd));
+    }
 }
