@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 468" width="860" height="468" role="img" aria-label="Terminal demo of scripts/demo.sh 12 0 showing normal routing, Kafka A outage fallback, recovery, GroupTransition, and zero-loss audit">
+  <title>kafka-active-active demo — scripts/demo.sh 12 0</title>
+  <style>
+    .bg { fill: #0d1117; }
+    .bar { fill: #161b22; }
+    .border { fill: none; stroke: #30363d; stroke-width: 1; }
+    .sep { stroke: #21262d; stroke-width: 1; }
+    .title { fill: #8b949e; font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    .bold { font-weight: 600; }
+    .fg { fill: #e6edf3; }
+    .muted { fill: #8b949e; }
+    .green { fill: #3fb950; }
+    .amber { fill: #d29922; }
+    .red { fill: #f85149; }
+    .blue { fill: #58a6ff; }
+    .cyan { fill: #79c0ff; }
+
+    /* Smooth 18s loop with 5s hold on final audit + success frame */
+    .s0 { opacity: 1; }
+    .s1 { opacity: 0; animation: show1 18s linear infinite; }
+    .s2 { opacity: 0; animation: show2 18s linear infinite; }
+    .s3 { opacity: 0; animation: show3 18s linear infinite; }
+    .s4 { opacity: 0; animation: show4 18s linear infinite; }
+    .s5 { opacity: 0; animation: show5 18s linear infinite; }
+    .s6 { opacity: 0; animation: show6 18s linear infinite; }
+    .s7 { opacity: 0; animation: show7 18s linear infinite; }
+    .s8 { opacity: 0; animation: show8 18s linear infinite; }
+    .s9 { opacity: 0; animation: show9 18s linear infinite; }
+    .cursor { animation: blink 1s steps(1, end) infinite; }
+    .prog { animation: progress 18s linear infinite; }
+
+    @keyframes show1 { 0%,4.9%{opacity:0} 5%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show2 { 0%,12.9%{opacity:0} 13%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show3 { 0%,21.9%{opacity:0} 22%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show4 { 0%,29.9%{opacity:0} 30%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show5 { 0%,38.9%{opacity:0} 39%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show6 { 0%,47.9%{opacity:0} 48%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show7 { 0%,55.9%{opacity:0} 56%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show8 { 0%,63.9%{opacity:0} 64%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes show9 { 0%,70.9%{opacity:0} 71%,96%{opacity:1} 98%,100%{opacity:0} }
+    @keyframes blink { 0%,49%{opacity:1} 50%,100%{opacity:0} }
+    @keyframes progress { 0%{width:0} 96%{width:812px} 98%,100%{width:0} }
+
+    @media (prefers-reduced-motion: reduce) {
+      .s1,.s2,.s3,.s4,.s5,.s6,.s7,.s8,.s9 { opacity: 1; animation: none; }
+      .cursor { animation: none; opacity: 0; }
+      .prog { animation: none; width: 812px; }
+    }
+  </style>
+
+  <!-- Window frame -->
+  <rect class="bg" x="0.5" y="0.5" width="859" height="467" rx="10"/>
+  <path class="bar" d="M 10.5 0.5 H 849.5 Q 859.5 0.5 859.5 10.5 V 34.5 H 0.5 V 10.5 Q 0.5 0.5 10.5 0.5 Z"/>
+  <line class="sep" x1="0.5" y1="34.5" x2="859.5" y2="34.5"/>
+  <rect class="border" x="0.5" y="0.5" width="859" height="467" rx="10"/>
+
+  <!-- Window controls -->
+  <circle cx="20" cy="17.5" r="5" fill="#484f58"/>
+  <circle cx="36" cy="17.5" r="5" fill="#484f58"/>
+  <circle cx="52" cy="17.5" r="5" fill="#484f58"/>
+  <text class="title" x="430" y="21.5" text-anchor="middle">kafka-active-active — scripts/demo.sh 12 0</text>
+
+  <!-- Command -->
+  <g class="s0 mono">
+    <text x="24" y="60"><tspan class="green bold">$</tspan><tspan class="fg" x="39">scripts/demo.sh 12 0</tspan></text>
+  </g>
+
+  <!-- Phase 1: Startup -->
+  <g class="s1 mono">
+    <text x="24" y="84"><tspan class="green">✔</tspan><tspan class="muted" x="40">kafka-a (localhost:19092) &amp; kafka-b (localhost:29092) Healthy</tspan></text>
+    <text x="24" y="104"><tspan class="muted">15:15:37</tspan><tspan class="muted" x="98">start</tspan><tspan class="muted" x="172">cluster_a=QaH9lFnj..  cluster_b=PbK8mGoj..  seed=0  events=12</tspan></text>
+  </g>
+
+  <!-- Phase 2: Healthy routing -->
+  <g class="s2 mono">
+    <text x="24" y="132"><tspan class="cyan bold">[1/4 Healthy]</tspan><tspan class="muted" x="148">P0 prefers Cluster A; B confirms via streaming replication</tspan></text>
+    <text x="24" y="152"><tspan class="muted">15:15:41</tspan><tspan class="muted" x="98">publish</tspan><tspan class="muted" x="172">event-1..3 (P0)</tspan><tspan class="green bold" x="302">CONFIRMED</tspan><tspan class="muted" x="466">A=DIRECT_RAW_ACK  B=REPLICATION_ACK</tspan></text>
+    <text x="24" y="172"><tspan class="muted">15:15:41</tspan><tspan class="muted" x="98">commit</tspan><tspan class="muted" x="172">consumer (B)</tspan><tspan class="green bold" x="302">CONFIRMED</tspan><tspan class="muted" x="466">mirrored to A &amp; B</tspan></text>
+  </g>
+
+  <!-- Phase 3: Fault injected -->
+  <g class="s3 mono">
+    <text x="24" y="200"><tspan class="red bold">[2/4 Outage]</tspan><tspan class="muted" x="148">docker compose stop kafka-a</tspan></text>
+    <text x="24" y="220"><tspan class="muted">15:15:43</tspan><tspan class="muted" x="98">fault</tspan><tspan class="red bold" x="172">cluster=A  action=process_stop</tspan></text>
+  </g>
+
+  <!-- Phase 4: Fallback & LOCAL_ONLY -->
+  <g class="s4 mono">
+    <text x="24" y="240"><tspan class="muted">15:15:45</tspan><tspan class="muted" x="98">publish</tspan><tspan class="muted" x="172">event-4 (P0)</tspan><tspan class="amber bold" x="302">ACCEPTED_DEGRADED</tspan><tspan class="muted" x="466">A=NONE  B=DIRECT_RAW_ACK (fallback)</tspan></text>
+    <text x="24" y="260"><tspan class="muted">15:15:47</tspan><tspan class="muted" x="98">publish</tspan><tspan class="muted" x="172">event-5..7 (P1)</tspan><tspan class="amber bold" x="302">ACCEPTED_DEGRADED</tspan><tspan class="muted" x="466">A=NONE  B=DIRECT_RAW_ACK</tspan></text>
+    <text x="24" y="280"><tspan class="muted">15:15:49</tspan><tspan class="muted" x="98">commit</tspan><tspan class="muted" x="172">consumer (B)</tspan><tspan class="amber bold" x="302">LOCAL_ONLY</tspan><tspan class="muted" x="466">4 completions queued on B</tspan></text>
+  </g>
+
+  <!-- Phase 5: Recovery -->
+  <g class="s5 mono">
+    <text x="24" y="308"><tspan class="blue bold">[3/4 Recovery]</tspan><tspan class="muted" x="148">docker compose up -d --wait kafka-a</tspan></text>
+    <text x="24" y="328"><tspan class="muted">15:15:55</tspan><tspan class="muted" x="98">recovery</tspan><tspan class="blue bold" x="172">cluster=A  action=broker_started</tspan></text>
+  </g>
+
+  <!-- Phase 6: Resumed CONFIRMED + Repair -->
+  <g class="s6 mono">
+    <text x="24" y="348"><tspan class="muted">15:15:56</tspan><tspan class="muted" x="98">publish</tspan><tspan class="muted" x="172">event-8..10 (P1)</tspan><tspan class="green bold" x="302">CONFIRMED</tspan><tspan class="muted" x="466">B=DIRECT_RAW_ACK  A=REPLICATION_ACK</tspan></text>
+    <text x="24" y="368"><tspan class="muted">15:16:02</tspan><tspan class="muted" x="98">repair</tspan><tspan class="muted" x="172">copied_to_a=0</tspan><tspan class="muted" x="302">completion_copies=4</tspan><tspan class="muted" x="466">GroupTransition.prepare()</tspan></text>
+  </g>
+
+  <!-- Phase 7: GroupTransition -->
+  <g class="s7 mono">
+    <text x="24" y="388"><tspan class="muted">15:16:07</tspan><tspan class="muted" x="98">switch</tspan><tspan class="muted" x="172">target=A</tspan><tspan class="green bold" x="302">filtered_records=12</tspan><tspan class="green bold" x="466">handler_calls=0</tspan></text>
+  </g>
+
+  <!-- Phase 8: Audit A & B -->
+  <g class="s8 mono">
+    <text x="24" y="414"><tspan class="green bold">[4/4 Verified]</tspan><tspan class="muted" x="148">A: {RAW.P0=5, REPLICA.P0=1, REPLICA.P1=6}  ·  B: {RAW.P0=1, REPLICA.P0=5, RAW.P1=6}</tspan></text>
+  </g>
+
+  <!-- Phase 9: Final verdict -->
+  <g class="s9 mono">
+    <text x="24" y="436"><tspan class="green bold">PASS</tspan><tspan class="fg" x="72">unique_events=12  ·  missing=0  ·  payload_conflicts=0  ·  completed_redeliveries=0</tspan><tspan class="green cursor" x="706">▌</tspan></text>
+  </g>
+
+  <!-- Subtle bottom timeline bar -->
+  <rect x="24" y="452" width="812" height="3" rx="1.5" fill="#21262d"/>
+  <rect class="prog" x="24" y="452" width="0" height="3" rx="1.5" fill="#3fb950"/>
+</svg>

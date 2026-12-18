@@ -22,6 +22,29 @@ The demo stops A while B handles writes and reads. After A recovers, the demo re
 
 In `build/reports/demo/events.jsonl`, both `audit` entries should show `unique_events=12` and `missing=0`. The `success` entry should show `completed_redeliveries=0`.
 
+![Animated terminal run of scripts/demo.sh 12 0 showing normal routing, Kafka A outage fallback, recovery, GroupTransition, and zero-loss audit](assets/demo-terminal.svg)
+
+<details>
+<summary>Sample <code>events.jsonl</code> excerpt (v0.5.0)</summary>
+
+```json
+{"time":"2026-12-18T15:15:37.001805Z","type":"start","topic":"kaa-demo-025a0b55-72f6-43bd-813e-7a69585db000","seed":0,"cluster_a":"QaH9lFnjS0m1L8o7Yp3Wbg","cluster_b":"PbK8mGojT1n2M9p8Zq4Xch"}
+{"time":"2026-12-18T15:15:41.823035Z","type":"publish","id":"seed-0-event-1","partition":0,"status":"CONFIRMED","a_evidence":"DIRECT_RAW_ACK","b_evidence":"REPLICATION_ACK","a_offset":1,"b_offset":1}
+{"time":"2026-12-18T15:15:41.941114Z","type":"consumer_commit","local_ids":2,"status":"CONFIRMED"}
+{"time":"2026-12-18T15:15:43.210955Z","type":"fault","action":"process_stop","cluster":"A"}
+{"time":"2026-12-18T15:15:45.215798Z","type":"publish","id":"seed-0-event-4","partition":0,"status":"ACCEPTED_DEGRADED","a_evidence":"NONE","b_evidence":"DIRECT_RAW_ACK","a_offset":"unconfirmed","b_offset":4}
+{"time":"2026-12-18T15:15:49.061314Z","type":"consumer_commit","local_ids":2,"status":"LOCAL_ONLY"}
+{"time":"2026-12-18T15:15:55.970665Z","type":"recovery","action":"broker_started","cluster":"A"}
+{"time":"2026-12-18T15:15:56.941644Z","type":"publish","id":"seed-0-event-8","partition":1,"status":"CONFIRMED","a_evidence":"REPLICATION_ACK","b_evidence":"DIRECT_RAW_ACK","a_offset":3,"b_offset":3}
+{"time":"2026-12-18T15:16:02.999339Z","type":"repair","copied_to_a":0,"completion_copies_to_a":4}
+{"time":"2026-12-18T15:16:07.293115Z","type":"transition","target":"A","filtered_records":12,"handler_calls":0}
+{"time":"2026-12-18T15:16:08.331379Z","type":"audit","cluster":"B","unique_events":12,"physical_records":12,"missing":0,"payload_conflicts":0,"records_by_kind_partition":"{REPLICA.P0=5, RAW.P1=6, RAW.P0=1}"}
+{"time":"2026-12-18T15:16:08.872829Z","type":"audit","cluster":"A","unique_events":12,"physical_records":12,"missing":0,"payload_conflicts":0,"records_by_kind_partition":"{REPLICA.P1=6, REPLICA.P0=1, RAW.P0=5}"}
+{"time":"2026-12-18T15:16:08.874206Z","type":"success","accepted_events":12,"handler_calls":12,"completed_redeliveries":0}
+```
+
+</details>
+
 ## How it works
 
 This SDK targets environments limited to **exactly two independent Kafka nodes** (for example, two hosts or two sites with no third failure domain for a quorum voter).
