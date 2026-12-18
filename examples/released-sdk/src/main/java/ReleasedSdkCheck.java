@@ -97,7 +97,7 @@ public final class ReleasedSdkCheck {
                             var event = delivery.event();
                             check(event.equals(sourceEvents.get(event.eventId())), "unexpected event on B");
                         }
-                        var commit = consumer.commit(batch.processed()).toCompletableFuture().join();
+                        var commit = consumer.commit(batch.processed());
                         check(commit.status() != CommitResult.Status.UNKNOWN, "consumer commit is uncertain");
                         for (var delivery : batch.records()) {
                             check(completedOnB.putIfAbsent(delivery.event().eventId(), commit.status()) == null,
@@ -188,7 +188,7 @@ public final class ReleasedSdkCheck {
                     if (batch.isEmpty()) return false;
                     check(batch.records().size() == 1 && batch.records().getFirst().event().equals(afterSwitch),
                             "target did not deliver only the new event");
-                    var commit = target.commit(batch.processed()).toCompletableFuture().join();
+                    var commit = target.commit(batch.processed());
                     check(commit.status() == CommitResult.Status.CONFIRMED
                                     && commit.peerConfirmedIds().contains(afterSwitch.eventId()),
                             "target did not commit the new event on both clusters");

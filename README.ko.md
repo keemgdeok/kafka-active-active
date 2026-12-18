@@ -43,7 +43,7 @@ A가 멈춘 동안 B에서 발행과 소비를 이어간다. A가 돌아오면 �
 Gradle 저장소에 `mavenCentral()`을 사용하고 SDK 의존성을 추가한다.
 
 ```kotlin
-implementation("io.github.keemgdeok:kafka-active-active:0.1.0")
+implementation("io.github.keemgdeok:kafka-active-active:0.5.0")
 ```
 
 `a`, `b`는 Kafka별 접속 설정이고 `topic`은 양쪽에서 사용하는 토픽 이름이다.
@@ -105,7 +105,7 @@ rootProject.name = "sdk-example"
 plugins { application }
 repositories { mavenCentral() }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
-dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.1.0") }
+dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.0") }
 application { mainClass.set("Example") }
 ```
 
@@ -167,7 +167,7 @@ public class Example {
 ./gradlew --no-daemon -p ../sdk-example run
 ```
 
-새 토픽의 첫 실행에서 `order-001`이 출력된다. 다시 실행하면 완료된 ID가 걸러진다. Consumer의 생성·poll·commit·close는 같은 스레드에서 수행한다. `commit()`은 이 스레드에서 Kafka I/O를 마친 뒤 완료된 stage를 반환한다.
+새 토픽의 첫 실행에서 `order-001`이 출력된다. 다시 실행하면 완료된 ID가 걸러진다. Consumer의 생성·poll·commit·close는 같은 스레드에서 수행한다. `commit()`은 이 스레드에서 Kafka I/O를 마친 뒤 `CommitResult`를 직접 반환한다.
 
 </details>
 

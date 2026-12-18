@@ -43,7 +43,7 @@ If the preferred write fails or its ACK deadline expires, the SDK attempts one w
 With `mavenCentral()` in your Gradle repositories, add the SDK dependency.
 
 ```kotlin
-implementation("io.github.keemgdeok:kafka-active-active:0.1.0")
+implementation("io.github.keemgdeok:kafka-active-active:0.5.0")
 ```
 
 `a` and `b` hold the Kafka connection settings. `topic` is the shared topic name.
@@ -105,7 +105,7 @@ Add `sdk-example/build.gradle.kts`.
 plugins { application }
 repositories { mavenCentral() }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
-dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.1.0") }
+dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.0") }
 application { mainClass.set("Example") }
 ```
 
@@ -167,7 +167,7 @@ Run from the repository root.
 ./gradlew --no-daemon -p ../sdk-example run
 ```
 
-On a fresh topic, the first run prints `order-001`. The next run filters that ID. Create, poll, commit, and close each consumer on the same thread. `commit()` does its Kafka I/O on that thread and returns a completed stage.
+On a fresh topic, the first run prints `order-001`. The next run filters that ID. Create, poll, commit, and close each consumer on the same thread. `commit()` does its Kafka I/O on that thread and returns `CommitResult` directly.
 
 </details>
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version="${1:-0.1.0}"
+version="${1:-0.5.0}"
 count="${2:-24}"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ || ! "$count" =~ ^[1-9][0-9]{0,4}$ ]]; then
   echo "Usage: $0 [released-version] [healthy-event-count (1..99999)]" >&2
