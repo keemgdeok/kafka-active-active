@@ -59,7 +59,7 @@ A single 2-node KRaft cluster requires a 2/2 quorum, so losing either node stops
 
 ![RAW routing to A.P0 and B.P1, replication between Kafka A and B, active consumption from A, and a dashed consumer path from B after a manual switch](assets/kafka-routing-consumer-switch.svg)
 
-If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. Even partitions prefer Cluster A and odd partitions prefer Cluster B. Each consumer group reads all partitions on one Kafka at a time. Automatic consumer promotion, cross-cluster distributed transactions, strict per-key ordering during faults, protection against losing the sole surviving copy, and external-sink exactly-once delivery are out of scope.
+If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. While a Kafka is unresponsive, new events go straight to the other one, with one probe per publish timeout (5 seconds by default). Even partitions prefer Cluster A and odd partitions prefer Cluster B. Each consumer group reads all partitions on one Kafka at a time. Automatic consumer promotion, cross-cluster distributed transactions, strict per-key ordering during faults, protection against losing the sole surviving copy, and external-sink exactly-once delivery are out of scope.
 
 ## Java usage
 
@@ -83,7 +83,7 @@ Pass the serialized payload as `byte[]`, handle the [publish result](#delivery-g
 |---|---|
 | Connections | Separate `bootstrap.servers` maps and authentication settings for A and B |
 | Event topic | New SDK-only topic with the same name and matching even partition count (`2..256`, e.g. 2 or 4) on both sides, replication factor 1, history retained from offset 0 |
-| Retention | Default (`RetentionMode.INFINITE`): `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1`. Opt-in finite mode (`RetentionMode.FINITE_WINDOW` + `ConsumerSettings.withDedupWindow(Duration)`): `cleanup.policy=delete`, `retention.ms > 0`, `retention.bytes=-1`, with `dedupWindow >= retention.ms + clockSkewBuffer` |
+| Retention | Default (`RetentionMode.INFINITE`): `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1`. Experimental finite mode (`RetentionMode.FINITE_WINDOW` + `ConsumerSettings.withDedupWindow(Duration)`): `cleanup.policy=delete`, `retention.ms > 0`, `retention.bytes=-1`, with `dedupWindow >= retention.ms + clockSkewBuffer`. See [known limitations](#finite-retention-limitations) |
 | Event size | Default `maxEventBytes` is 900,000 bytes for the UTF-8 event ID, UTF-8 key, and payload combined. Use the same value for the publisher, replication, consumer, and repair. |
 
 A record without SDK headers or larger than the replication size limit can stop replication from its source broker. The SDK requires access to event and internal topics, group offsets, and transactional IDs. [Compose configuration](infra/compose.yaml)
@@ -221,7 +221,15 @@ Optional custom `Event` headers (excluding the reserved `kaa.` prefix) propagate
 
 For a manual switch, stop all source consumers and keep them stopped. With both Kafka deployments reachable, use `GroupTransition.prepare()` to recover data and completion history, then call `startTarget()`. Each Kafka keeps its own offsets. The target uses the recovered completion history to skip completed events. [Transition example](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
-During preparation in default infinite-history mode, data repair scans both event logs from offset 0 up to the captured boundaries and resets target offsets to 0. In opt-in finite-retention mode (`RetentionMode.FINITE_WINDOW` / `ConsumerSettings.withDedupWindow(Duration)`), `RepairService` tracks generation-scoped convergence watermarks (`__kaa_repair_watermark_<hash>`), `CompletionReplicator` expires `v2` markers older than `dedupWindow` via tombstones, and `GroupTransition` resumes the target consumer from bounded per-partition offsets (`>= targetBeginningOffset`) instead of offset 0. Repair has a 5-minute deadline and an index limit of 1,000,000 unique event IDs or an estimated 256 MiB per scan window; if a limit is exceeded or unverified retention deletion is detected, preparation fails closed before the target consumer starts. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+During preparation in default infinite-history mode, data repair scans both event logs from offset 0 up to the captured boundaries and resets target offsets to 0. In experimental finite-retention mode (`RetentionMode.FINITE_WINDOW` / `ConsumerSettings.withDedupWindow(Duration)`), `RepairService` tracks generation-scoped convergence watermarks (`__kaa_repair_watermark_<hash>`), `CompletionReplicator` expires `v2` markers older than `dedupWindow` via tombstones, and `GroupTransition` resumes the target consumer from bounded per-partition offsets (`>= targetBeginningOffset`) instead of offset 0. Repair has a 5-minute deadline and an index limit of 1,000,000 unique event IDs or an estimated 256 MiB per scan window; if a limit is exceeded or unverified retention deletion is detected, preparation fails closed before the target consumer starts. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+
+### Finite-retention limitations
+
+Finite-retention mode is experimental. Use the default infinite mode where these limits are not acceptable.
+
+- **Completed events can be delivered again after a switch.** Kafka deletes whole log segments, so an event can outlive `retention.ms` by up to `segment.ms` (7 days by default) or longer, while its completion marker expires after `dedupWindow`. The SDK does not check `segment.ms`.
+- **Recovery can be blocked once events expire.** If a broker or topic is replaced, or no repair succeeded before the first expiry, repair and `GroupTransition` fail closed. Replication from the surviving Kafka to a replacement also fails. Run `RepairService` periodically, well within `retention.ms`; this does not cover replacement.
+- **A running consumer does not evict expired completion IDs.** At `maxCompletedEntries` (1,000,000 by default), `commit()` throws. Expired markers are removed only by `CompletionReplicator` while the group is stopped.
 
 [Publisher settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [Consumer settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (Finite Retention)](adr/0001-finite-retention-and-completion-lifecycle.md) · [Dual-Host Runbook](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [Build tasks](build.gradle.kts)
 

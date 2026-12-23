@@ -59,7 +59,7 @@ A가 멈춘 동안 B에서 발행과 소비를 이어간다. A가 돌아오면 �
 
 ![A.P0과 B.P1로 RAW 발행, Kafka A와 B 사이 복제, A에서 소비, 수동 전환 후 B에서 소비하는 점선 경로](assets/kafka-routing-consumer-switch.svg)
 
-담당 Kafka에 쓰지 못하거나 ACK 기한이 지나면 상대 Kafka의 같은 파티션에 한 번 쓰기를 시도한다. 짝수 파티션은 A, 홀수 파티션은 B를 우선 대상으로 사용한다. 각 소비 그룹은 한 번에 Kafka 한 곳에서 모든 파티션을 읽는다. 자동 소비 승격, 클러스터 간 분산 트랜잭션, 장애 중 엄격한 key 순서, 유일하게 남은 사본의 저장소 손실 방어, 외부 시스템 쓰기의 exactly-once는 범위 밖이다.
+담당 Kafka에 쓰지 못하거나 ACK 기한이 지나면 상대 Kafka의 같은 파티션에 한 번 쓰기를 시도한다. 한쪽이 응답하지 않는 동안 새 이벤트는 곧바로 상대 Kafka로 보내고, 발행 제한 시간(기본 5초)마다 한 건으로 복귀 여부를 확인한다. 짝수 파티션은 A, 홀수 파티션은 B를 우선 대상으로 사용한다. 각 소비 그룹은 한 번에 Kafka 한 곳에서 모든 파티션을 읽는다. 자동 소비 승격, 클러스터 간 분산 트랜잭션, 장애 중 엄격한 key 순서, 유일하게 남은 사본의 저장소 손실 방어, 외부 시스템 쓰기의 exactly-once는 범위 밖이다.
 
 ## Java 사용법
 
@@ -83,7 +83,7 @@ var resultStage = publisher.send(new Event(eventId, key, payloadBytes));
 |---|---|
 | 접속 설정 | A/B별 `bootstrap.servers` 맵과 인증 설정 |
 | 이벤트 토픽 | 양쪽에 같은 이름과 동일한 짝수 파티션 수(`2..256`, 예: 2 또는 4)로 만든 새 SDK 전용 토픽, 복제 계수 1, offset 0부터 이력 보존 |
-| 보존 설정 | 기본(`RetentionMode.INFINITE`): `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1`. 선택적 유한 보존(`RetentionMode.FINITE_WINDOW` + `ConsumerSettings.withDedupWindow(Duration)`): `cleanup.policy=delete`, `retention.ms > 0`, `retention.bytes=-1` 및 `dedupWindow >= retention.ms + clockSkewBuffer` |
+| 보존 설정 | 기본(`RetentionMode.INFINITE`): `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1`. 실험적 유한 보존(`RetentionMode.FINITE_WINDOW` + `ConsumerSettings.withDedupWindow(Duration)`): `cleanup.policy=delete`, `retention.ms > 0`, `retention.bytes=-1` 및 `dedupWindow >= retention.ms + clockSkewBuffer`. [알려진 한계](#유한-보존-모드의-한계) 참고 |
 | 이벤트 크기 | `maxEventBytes` 기본값은 UTF-8 이벤트 ID, UTF-8 key, payload를 합해 900,000바이트다. 발행·복제·소비·복구에 같은 값을 사용한다. |
 
 SDK 헤더가 없거나 복제 크기 한도를 초과한 레코드가 있으면 그 레코드를 읽는 쪽의 복제가 멈출 수 있다. 이벤트·내부 토픽, 소비 그룹 offset, transactional ID에 접근할 권한이 필요하다. [Compose 설정](infra/compose.yaml)
@@ -221,7 +221,15 @@ docker compose -f infra/compose.yaml down
 
 수동 전환 시 기존 Consumer를 모두 종료하고 중지 상태를 유지한다. 양쪽 Kafka에 접근할 수 있을 때 `GroupTransition.prepare()`로 데이터와 완료 이력을 복구한 뒤 `startTarget()`을 호출한다. Offset은 각 Kafka에서 따로 관리한다. 전환 대상은 복구한 완료 이력으로 이미 처리한 이벤트를 건너뛴다. [전환 예제](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
-기본 무한 보존 모드에서는 전환 준비 중 데이터 복구가 양쪽 이벤트 로그를 offset 0부터 캡처한 경계까지 스캔하고 대상 오프셋을 0으로 재설정한다. 선택적 유한 보존 모드(`RetentionMode.FINITE_WINDOW` / `ConsumerSettings.withDedupWindow(Duration)`)에서는 `RepairService`가 세대별 수렴 워터마크(`__kaa_repair_watermark_<hash>`)로 증분 스캔하고, `CompletionReplicator`가 `dedupWindow`가 지난 `v2` 마커를 tombstone으로 만료시키며, `GroupTransition`은 offset 0 대신 파티션별 유한 재개 오프셋(`>= targetBeginningOffset`)에서 대상 Consumer를 시작한다. 복구 제한 시간은 5분이며 스캔 윈도우당 인덱스 한도는 고유 이벤트 ID 100만 개와 추정 크기 256 MiB 중 먼저 도달하는 값이다. 한도를 넘거나 미검증 보존 삭제가 감지되면 준비가 fail-closed로 실패하고 대상 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+기본 무한 보존 모드에서는 전환 준비 중 데이터 복구가 양쪽 이벤트 로그를 offset 0부터 캡처한 경계까지 스캔하고 대상 오프셋을 0으로 재설정한다. 실험적 유한 보존 모드(`RetentionMode.FINITE_WINDOW` / `ConsumerSettings.withDedupWindow(Duration)`)에서는 `RepairService`가 세대별 수렴 워터마크(`__kaa_repair_watermark_<hash>`)로 증분 스캔하고, `CompletionReplicator`가 `dedupWindow`가 지난 `v2` 마커를 tombstone으로 만료시키며, `GroupTransition`은 offset 0 대신 파티션별 유한 재개 오프셋(`>= targetBeginningOffset`)에서 대상 Consumer를 시작한다. 복구 제한 시간은 5분이며 스캔 윈도우당 인덱스 한도는 고유 이벤트 ID 100만 개와 추정 크기 256 MiB 중 먼저 도달하는 값이다. 한도를 넘거나 미검증 보존 삭제가 감지되면 준비가 fail-closed로 실패하고 대상 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+
+### 유한 보존 모드의 한계
+
+유한 보존 모드는 실험 기능이다. 아래 한계를 받아들일 수 없다면 기본 무한 보존 모드를 사용한다.
+
+- **전환 후 완료된 이벤트가 다시 전달될 수 있다.** Kafka는 로그를 세그먼트 단위로 삭제하므로 이벤트가 `retention.ms`보다 `segment.ms`(기본 7일)만큼, 또는 그 이상 오래 남을 수 있다. 반면 완료 마커는 `dedupWindow`가 지나면 만료된다. SDK는 `segment.ms`를 검사하지 않는다.
+- **이벤트가 만료된 뒤에는 복구가 막힐 수 있다.** 브로커나 토픽을 교체했거나 첫 만료 전에 성공한 복구가 없으면 복구와 `GroupTransition`이 fail-closed로 실패한다. 남은 Kafka에서 교체된 Kafka로 가는 복제도 실패한다. `RepairService`를 `retention.ms`보다 충분히 짧은 주기로 실행해야 하며, 이것으로도 교체 상황은 해결되지 않는다.
+- **실행 중인 Consumer는 만료된 완료 ID를 메모리에서 지우지 않는다.** `maxCompletedEntries`(기본 100만 개)에 도달하면 `commit()`이 예외를 던진다. 만료된 마커는 그룹을 중지한 상태에서 `CompletionReplicator`를 실행해야만 제거된다.
 
 [발행 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [소비 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (유한 보존 설계)](adr/0001-finite-retention-and-completion-lifecycle.md) · [Dual-Host 검증 런북](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [빌드 작업](build.gradle.kts)
 

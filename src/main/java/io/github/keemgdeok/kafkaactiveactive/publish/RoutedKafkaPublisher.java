@@ -41,7 +41,8 @@ import org.apache.kafka.clients.producer.RecordMetadata;
  *
  * <p>Normal writes go to the preferred cluster for the event partition (even partitions to cluster A,
  * odd partitions to cluster B). If the preferred write fails or exceeds {@link PublishConfig#preferredAckTimeout()},
- * the publisher attempts one fallback write to the same partition on the peer cluster.
+ * the publisher attempts one fallback write to the same partition on the peer cluster. New requests then
+ * go to the peer first, apart from one probe per {@link PublishConfig#timeout()}, until the cluster responds.
  *
  * <p>Dual-store {@link PublishResult.Status#CONFIRMED} outcomes require either direct ACKs from both
  * distinct clusters or one direct ACK paired with a verified replication ACK from the internal
@@ -63,6 +64,9 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
     private final Map<UUID, Request> requestsByAttemptId = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicReferenceArray<AcknowledgementReader.Generation> generations =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(2);
+    /** Next probe time per side; null while the side is responsive. */
+    private final java.util.concurrent.atomic.AtomicReferenceArray<Long> probeAt =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(2);
     private final java.util.concurrent.atomic.AtomicLong invalidReceipts = new java.util.concurrent.atomic.AtomicLong();
     private List<AcknowledgementReader> readers = List.of();
     private volatile int knownPartitionCount;
@@ -80,6 +84,23 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         generations.set(side, generation);
         if (generation != null) {
             knownPartitionCount = generation.partitionCount();
+            // A reader becomes ready only after reaching both clusters.
+            probeAt.set(0, null);
+            probeAt.set(1, null);
+        }
+    }
+    private int firstSide(int preferred) {
+        Long due = probeAt.get(preferred);
+        if (due == null || probeAt.get(1 - preferred) != null) { return preferred; }
+        long now = clock.getAsLong();
+        boolean probe = now - due >= 0
+                && probeAt.compareAndSet(preferred, due, now + config.timeout().toNanos());
+        return probe ? preferred : 1 - preferred;
+    }
+    private void markUnresponsive(int side) {
+        if (probeAt.compareAndSet(side, null, clock.getAsLong() + config.timeout().toNanos())) {
+            // Run outside the caller's request lock: this locks every other active request.
+            timer.execute(() -> active.forEach(Request::stopWaitingForUnresponsivePeer));
         }
     }
     boolean hasMatchingPending(Iterable<org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]>> records) {
@@ -326,7 +347,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
 
         private Request(Event event) {
             this.event = event;
-            preferredSide = EventConstraints.preferredSide(event.partition());
+            preferredSide = firstSide(EventConstraints.preferredSide(event.partition()));
             admittedAt = clock.getAsLong();
             deadline = admittedAt + config.timeout().toNanos();
             fallbackAt = admittedAt + config.preferredAckTimeout().toNanos();
@@ -362,6 +383,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         }
         private synchronized void fallbackIfNeeded() {
             if (attempts[preferredSide].rawOffset == null && clock.getAsLong() - fallbackAt >= 0) {
+                if (!responseFrozen && !attempts[preferredSide].sendFinished) { markUnresponsive(preferredSide); }
                 schedule(1 - preferredSide);
             }
         }
@@ -369,6 +391,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
             var attempt = attempts[side];
             if (attempt.sendFinished) { return; }
             attempt.sendFinished = true;
+            if (metadata != null && error == null) { probeAt.set(side, null); }
             if (clock.getAsLong() - deadline >= 0 && !responseFrozen) { freezeResponse("deadline elapsed"); }
             if (!responseFrozen) {
                 if (metadata != null && error == null && metadata.hasOffset()
@@ -382,6 +405,7 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
                         attempt.outcome = new PublishResult.BrokerResult(FAILED, null,
                                 error == null ? "InvalidMetadata" : error.getClass().getSimpleName());
                     }
+                    if (error instanceof org.apache.kafka.common.errors.RetriableException) { markUnresponsive(side); }
                     if (side == preferredSide) { schedule(1 - side); }
                 }
                 if (ackCount() == 2) { freezeResponse("both storage ACKs confirmed"); }
@@ -432,7 +456,13 @@ public final class RoutedKafkaPublisher implements AutoCloseable {
         }
         private boolean cannotConfirmSecondStore() {
             int acked = attempts[0].outcome.delivery() == ACKNOWLEDGED ? 0 : 1;
-            return !attempts[acked].canReceiveReceipt();
+            return !attempts[acked].canReceiveReceipt()
+                    || (!attempts[1 - acked].scheduled && probeAt.get(1 - acked) != null);
+        }
+        private synchronized void stopWaitingForUnresponsivePeer() {
+            if (!responseFrozen && ackCount() == 1 && cannotConfirmSecondStore()) {
+                freezeResponse("single storage ACK confirmed; peer cluster unresponsive");
+            }
         }
         private boolean hasIndependentAckEvidence() {
             if (attempts[0].outcome.evidence() == PublishResult.Evidence.REPLICATION_ACK
