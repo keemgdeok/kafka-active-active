@@ -66,7 +66,7 @@ A가 멈춘 동안 B에서 발행과 소비를 이어간다. A가 돌아오면 �
 Gradle 저장소에 `mavenCentral()`을 사용하고 SDK 의존성을 추가한다.
 
 ```kotlin
-implementation("io.github.keemgdeok:kafka-active-active:0.5.0")
+implementation("io.github.keemgdeok:kafka-active-active:0.5.1")
 ```
 
 `a`, `b`는 Kafka별 접속 설정이고 `topic`은 양쪽에서 사용하는 토픽 이름이다.
@@ -128,7 +128,7 @@ rootProject.name = "sdk-example"
 plugins { application }
 repositories { mavenCentral() }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
-dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.0") }
+dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.1") }
 application { mainClass.set("Example") }
 ```
 

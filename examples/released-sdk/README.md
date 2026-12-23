@@ -3,8 +3,8 @@
 Run from the checkout with JDK 21 and Docker Compose. The two brokers use local ports 19092 and 29092.
 
 ```sh
-scripts/verify-released-sdk.sh 0.5.0
-scripts/verify-released-sdk.sh 0.5.0 2000
+scripts/verify-released-sdk.sh 0.5.1
+scripts/verify-released-sdk.sh 0.5.1 2000
 ```
 
 The first argument selects a Maven Central release. The second sets the number of events sent before the outage. It defaults to 24. The standalone Gradle app uses a fresh cache for each run. The **Released SDK check** action also accepts a version and runs the 24-event scenario.
