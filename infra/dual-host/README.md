@@ -52,16 +52,18 @@ When prompted `>>> INJECT FAULT NOW on Host A`, execute one of the three indepen
 3. Wait for **Host A** to come back online (`docker compose ... up -d --wait`).
 4. On **Host C**: press `ENTER` — verifies convergence, 0 missing events, 0 completed redeliveries.
 
-### Scenario B: Asymmetric Network Partition (`iptables` / `tc`)
-1. On **Host A**: block traffic from Host C / Host B to port `19092`:
+### Scenario B: Network Partition (`iptables` / `tc`)
+Docker diverts published-port traffic before the `INPUT` chain, so the rule must go in `DOCKER-USER` and match the original port. This requires Docker's iptables backend; its nftables backend has no `DOCKER-USER` chain.
+
+1. On **Host A**: block traffic from Host C / Host B to published port `19092`:
    ```bash
-   sudo iptables -I INPUT -p tcp --dport 19092 -j DROP
+   sudo iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport 19092 -j DROP
    ```
    *(Optional WAN latency simulation before the partition: `sudo tc qdisc add dev eth0 root netem delay 25ms 5ms`)*
-2. On **Host C**: press `ENTER` — Host B continues accepting all 4 partitions and committing `LOCAL_ONLY`.
+2. On **Host C**: press `ENTER` — Host B continues accepting all 4 partitions and committing `LOCAL_ONLY`. The harness fails if no outage publish was degraded, because the fault did not take effect.
 3. On **Host A**: remove the firewall drop rule:
    ```bash
-   sudo iptables -D INPUT -p tcp --dport 19092 -j DROP
+   sudo iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport 19092 -j DROP
    ```
 4. On **Host C**: press `ENTER` — verifies full replication/repair convergence and 0 completed redeliveries on switch.
 

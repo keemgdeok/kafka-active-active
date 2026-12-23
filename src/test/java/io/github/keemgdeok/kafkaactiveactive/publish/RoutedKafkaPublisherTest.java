@@ -181,6 +181,43 @@ class RoutedKafkaPublisherTest {
         a.completeNext(); assertEquals(1, publisher.pendingRequests()); b.completeNext();
         assertEquals(0, publisher.pendingRequests()); assertEquals(snapshot, response.join());
     }
+    @Test void unresponsivePreferredClusterIsBypassedAndProbedWithoutExhaustingAdmission() throws Exception {
+        var left = new ControlledProducer();
+        var right = new ControlledProducer();
+        var config = new PublishConfig("events", TIMEOUT, 3, 128, Duration.ofMillis(200));
+        try (var live = new RoutedKafkaPublisher(config, left, right, clock::get)) {
+            live.observe(0, AB); live.observe(1, BA);
+            var stuck = live.send(EVENT).toCompletableFuture(); left.next();
+            var waitingForReceipt = live.send(new Event("b-raw", "hello", new byte[] {1})).toCompletableFuture();
+            right.next(); right.completeNext();
+            assertFalse(waitingForReceipt.isDone());
+            clock.set(Duration.ofSeconds(1).toNanos()); live.expirePending();
+            right.next(); right.completeNext();
+            assertEquals(ACCEPTED_DEGRADED, waitingForReceipt.get(2, TimeUnit.SECONDS).status());
+
+            for (int i = 0; i < 20; i++) {
+                var bypassed = live.send(new Event("bypass-" + i, "kafka", new byte[] {2})).toCompletableFuture();
+                assertEquals(0, right.next().partition()); right.completeNext();
+                assertEquals(ACCEPTED_DEGRADED, bypassed.get(2, TimeUnit.SECONDS).status());
+                assertEquals(1, live.pendingRequests(), "only the original unresolved write may hold capacity");
+            }
+            assertEquals(1, left.history().size());
+
+            clock.set(Duration.ofSeconds(31).toNanos()); live.expirePending(); stuck.get(2, TimeUnit.SECONDS);
+            live.send(new Event("probe", "kafka", new byte[] {3})); left.next();
+            live.send(new Event("not-a-probe", "kafka", new byte[] {4})); right.next(); right.completeNext();
+            assertEquals(2, left.history().size(), "one request probes per retry window");
+
+            left.completeNext(); left.completeNext();
+            live.send(new Event("recovered", "kafka", new byte[] {5})); left.next();
+        }
+    }
+    @Test void readyConfirmationReaderEndsPreferredClusterBypass() throws Exception {
+        publisher.send(EVENT); a.next(); fallback(); b.next(); expire();
+        a.errorNext(new TimeoutException()); b.completeNext();
+        publisher.observe(1, BA);
+        publisher.send(new Event("after-recovery", "kafka", new byte[] {1})); a.next();
+    }
     @Test void callbackAtDeadlineIsNotEvidenceEvenBeforeTimerRuns() throws Exception {
         var response = publisher.send(EVENT).toCompletableFuture(); a.next(); fallback(); b.next();
         clock.set(TIMEOUT.toNanos()); a.completeNext(); b.completeNext();

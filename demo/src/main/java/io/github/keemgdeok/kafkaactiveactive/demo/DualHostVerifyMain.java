@@ -181,7 +181,11 @@ public final class DualHostVerifyMain {
                     var stdin = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
                     System.out.println(">>> INJECT FAULT NOW on Host A (host reboot / iptables partition / volume wipe), then press ENTER to publish outage batch...");
                     stdin.readLine();
+                    int degradedBeforeFault = degradedPublishes.get();
                     publishWindowed(publisher, phase2);
+                    if (degradedPublishes.get() == degradedBeforeFault) {
+                        throw new IllegalStateException("no degraded publish observed; the fault on Host A did not take effect");
+                    }
                     await(() -> committed.size() >= allEvents.size(), consumerWorker, Duration.ofSeconds(120));
                     System.out.println(">>> RECOVER Host A NOW (recreate topic if volume wiped), then press ENTER to run GroupTransition and full EventAudit...");
                     stdin.readLine();
