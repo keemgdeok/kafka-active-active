@@ -66,7 +66,7 @@ If the preferred write fails or its ACK deadline expires, the SDK attempts one w
 With `mavenCentral()` in your Gradle repositories, add the SDK dependency.
 
 ```kotlin
-implementation("io.github.keemgdeok:kafka-active-active:0.5.0")
+implementation("io.github.keemgdeok:kafka-active-active:0.5.1")
 ```
 
 `a` and `b` hold the Kafka connection settings. `topic` is the shared topic name.
@@ -128,7 +128,7 @@ Add `sdk-example/build.gradle.kts`.
 plugins { application }
 repositories { mavenCentral() }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
-dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.0") }
+dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.1") }
 application { mainClass.set("Example") }
 ```
 
