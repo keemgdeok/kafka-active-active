@@ -78,7 +78,7 @@ Kafka마다 브로커가 한 대이므로 토픽의 복제 계수는 항상 1이
 Gradle 저장소에 `mavenCentral()`을 넣고 의존성을 추가한다.
 
 ```kotlin
-implementation("io.github.keemgdeok:kafka-active-active:0.5.1")
+implementation("io.github.keemgdeok:kafka-active-active:0.5.2")
 ```
 
 `a`와 `b`에는 각 Kafka의 접속 설정을, `topic`에는 양쪽에서 함께 쓰는 토픽 이름을 넣는다.
@@ -140,7 +140,7 @@ rootProject.name = "sdk-example"
 plugins { application }
 repositories { mavenCentral() }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
-dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.1") }
+dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.2") }
 application { mainClass.set("Example") }
 ```
 

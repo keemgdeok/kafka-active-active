@@ -78,7 +78,7 @@ Not supported:
 With `mavenCentral()` in your Gradle repositories, add the SDK dependency.
 
 ```kotlin
-implementation("io.github.keemgdeok:kafka-active-active:0.5.1")
+implementation("io.github.keemgdeok:kafka-active-active:0.5.2")
 ```
 
 `a` and `b` hold the Kafka connection settings. `topic` is the shared topic name.
@@ -140,7 +140,7 @@ Add `sdk-example/build.gradle.kts`.
 plugins { application }
 repositories { mavenCentral() }
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
-dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.1") }
+dependencies { implementation("io.github.keemgdeok:kafka-active-active:0.5.2") }
 application { mainClass.set("Example") }
 ```
 
