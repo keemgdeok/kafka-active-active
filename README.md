@@ -4,7 +4,9 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-Java 21 SDK for two independent single-node Kafka deployments (`RF=1` each). Routes writes by key, replicates records to the same partition on the peer, and filters completed events.
+A Java 21 SDK for environments that can only run two Kafka nodes. Joined into one KRaft cluster, two nodes lose quorum as soon as either one stops. This SDK keeps them as two independent single-node deployments (`RF=1` each) and handles replication and failover between them.
+
+Events are routed to A or B by key and replicated to the same partition on the other side. If one side stops, writes go to the other. When you switch a consumer group between them, events it already completed are skipped.
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Java usage](#java-usage) · [Delivery guarantees](#delivery-guarantees)
 
@@ -47,19 +49,29 @@ In `build/reports/demo/events.jsonl`, both `audit` entries should show `unique_e
 
 ## How it works
 
-This SDK targets environments limited to **exactly two independent Kafka nodes** (for example, two hosts or two sites with no third failure domain for a quorum voter).
+If you can run three or more brokers, or place one more controller at a third site, use a KRaft cluster instead.
 
-| Topology | Recommended approach |
+| Environment | Recommended setup |
 |---|---|
-| 1 node | Single Kafka broker; no active-active SDK needed |
-| 3+ nodes (or 2 brokers + 3rd-site controller witness) | Native KRaft cluster with quorum failover |
-| Exactly 2 nodes / 2 sites (no 3rd voter) | Two independent single-node Kafkas (`RF=1` each) connected with this SDK |
+| 1 node | A single Kafka broker, without this SDK |
+| 3+ nodes, or 2 brokers and a controller at a third site | A KRaft cluster |
+| 2 nodes and no third site | Two independent single-node Kafkas connected with this SDK |
 
-A single 2-node KRaft cluster requires a 2/2 quorum, so losing either node stops the cluster. Running two independent single-node deployments trades quorum consensus for availability on the surviving node; `RF=1` per topic is a direct consequence of each deployment having one broker.
+Each deployment has one broker, so every topic has a replication factor of 1. Publishing and consuming can continue when one side stops, but an event is lost for good if its disk fails before the event is replicated.
 
 ![RAW routing to A.P0 and B.P1, replication between Kafka A and B, active consumption from A, and a dashed consumer path from B after a manual switch](assets/kafka-routing-consumer-switch.svg)
 
-If the preferred write fails or its ACK deadline expires, the SDK attempts one write to the same partition on the other Kafka. While a Kafka is unresponsive, new events go straight to the other one, with one probe per publish timeout (5 seconds by default). Even partitions prefer Cluster A and odd partitions prefer Cluster B. Each consumer group reads all partitions on one Kafka at a time. Automatic consumer promotion, cross-cluster distributed transactions, strict per-key ordering during faults, protection against losing the sole surviving copy, and external-sink exactly-once delivery are out of scope.
+Even partitions are written to A first and odd partitions to B. If that write fails or its ACK is late, the SDK tries the same partition on the other Kafka once. While one side is unresponsive, new events go straight to the other. One event per publish timeout (5 seconds by default) still goes to the unresponsive side to check whether it is back.
+
+A consumer group reads all partitions from one Kafka at a time.
+
+Not supported:
+
+- Automatic consumer failover
+- Transactions across the two Kafkas
+- Per-key ordering during faults
+- Recovery after the only remaining copy is lost
+- Exactly-once writes to external systems
 
 ## Java usage
 
@@ -86,7 +98,7 @@ Pass the serialized payload as `byte[]`, handle the [publish result](#delivery-g
 | Retention | Default (`RetentionMode.INFINITE`): `cleanup.policy=delete`, `retention.ms=-1`, `retention.bytes=-1`. Experimental finite mode (`RetentionMode.FINITE_WINDOW` + `ConsumerSettings.withDedupWindow(Duration)`): `cleanup.policy=delete`, `retention.ms > 0`, `retention.bytes=-1`, with `dedupWindow >= retention.ms + clockSkewBuffer`. See [known limitations](#finite-retention-limitations) |
 | Event size | Default `maxEventBytes` is 900,000 bytes for the UTF-8 event ID, UTF-8 key, and payload combined. Use the same value for the publisher, replication, consumer, and repair. |
 
-A record without SDK headers or larger than the replication size limit can stop replication from its source broker. The SDK requires access to event and internal topics, group offsets, and transactional IDs. [Compose configuration](infra/compose.yaml)
+A record without SDK headers, or one larger than the size limit, can stop replication out of the Kafka that holds it. The connecting account needs access to the event and internal topics, group offsets, and transactional IDs. [Compose configuration](infra/compose.yaml)
 
 ### Producer example
 
@@ -202,34 +214,46 @@ docker compose -f infra/compose.yaml down
 
 ## Delivery guarantees
 
-| Publish result | Evidence at response time |
+| Publish result | Meaning |
 |---|---|
-| `CONFIRMED` | Storage ACKs from both Kafka deployments |
-| `ACCEPTED_DEGRADED` | One storage ACK. Losing the only copy before replication can lose the event |
-| `UNKNOWN` | Storage unconfirmed. The event may already exist |
+| `CONFIRMED` | Confirmed on both Kafkas |
+| `ACCEPTED_DEGRADED` | Confirmed on one side only. If that copy is lost before replication, so is the event |
+| `UNKNOWN` | Could not confirm storage. The event may already be stored |
 | `REJECTED` | Rejected before a write attempt |
 
 Retry `UNKNOWN` with the same ID, key, and payload. Resolve the cause of `REJECTED` before retrying.
 
-Consumer commits are synchronous and per partition (`ActiveKafkaConsumer.commit(ProcessedBatch)` returns `CommitResult` directly). `CONFIRMED` verifies newly completed IDs on both sides. `LOCAL_ONLY` verifies them on the active Kafka. On `UNKNOWN`, reopen the same group on the same Kafka. Processing can repeat before completion is recorded. Faults and recovery can cause duplicates and change order within a key. [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java)
+`commit()` returns a [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java). `CONFIRMED` means the completion history was confirmed on both sides, and `LOCAL_ONLY` means it was confirmed only on the Kafka being read. On `UNKNOWN`, close the consumer and reopen the same group on the same Kafka.
 
-Optional custom `Event` headers (excluding the reserved `kaa.` prefix) propagate across publish, streaming replication, repair, and consumption without changing the SHA-256 `(key, payload)` identity hash. Pass an [SdkMetricsListener](src/main/java/io/github/keemgdeok/kafkaactiveactive/metrics/SdkMetricsListener.java) to observe publish outcomes/latency, replication batches/failures, repair runs, completion replay duration, and consumer commits with zero extra runtime dependencies.
+If the process stops before completion is recorded, the same event can be processed again. Faults and recovery can also cause duplicate records and change the order within a key.
+
+Headers set on an `Event` reach the consumer unchanged, including through replication and repair. Names starting with `kaa.` are reserved. Headers are not part of the event's identity: two events with the same key and payload count as the same content.
+
+To collect publish, replication, repair, and commit metrics, implement [SdkMetricsListener](src/main/java/io/github/keemgdeok/kafkaactiveactive/metrics/SdkMetricsListener.java).
 
 ## Recovery and consumer switching
 
-`RepairService.runOnce()` fills missing copies within a captured log boundary. [RepairService](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairService.java)
+[`RepairService.runOnce()`](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairService.java) compares both logs and copies events missing from either side. Events that arrive after it starts are left for the next run.
 
-For a manual switch, stop all source consumers and keep them stopped. With both Kafka deployments reachable, use `GroupTransition.prepare()` to recover data and completion history, then call `startTarget()`. Each Kafka keeps its own offsets. The target uses the recovered completion history to skip completed events. [Transition example](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
+To switch a consumer group to the other Kafka:
 
-During preparation in default infinite-history mode, data repair scans both event logs from offset 0 up to the captured boundaries and resets target offsets to 0. In experimental finite-retention mode (`RetentionMode.FINITE_WINDOW` / `ConsumerSettings.withDedupWindow(Duration)`), `RepairService` tracks generation-scoped convergence watermarks (`__kaa_repair_watermark_<hash>`), `CompletionReplicator` expires `v2` markers older than `dedupWindow` via tombstones, and `GroupTransition` resumes the target consumer from bounded per-partition offsets (`>= targetBeginningOffset`) instead of offset 0. Repair has a 5-minute deadline and an index limit of 1,000,000 unique event IDs or an estimated 256 MiB per scan window; if a limit is exceeded or unverified retention deletion is detected, preparation fails closed before the target consumer starts. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+1. Stop all of its consumers and keep them stopped until the switch is done.
+2. Make sure both Kafkas are reachable, then call `GroupTransition.prepare()`. It fills in missing events and completion history.
+3. Call `startTarget()` to start consuming from the new Kafka. Completed events are skipped.
+
+Each Kafka keeps its own offsets, so they are not carried over. [Transition example](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
+
+In the default mode, `prepare()` reads both logs from the beginning and sets the new Kafka's offsets to 0, so switching takes longer as events accumulate. In finite-retention mode it reads from the last verified position and starts consuming from the events that are still retained. See [ADR-0001](adr/0001-finite-retention-and-completion-lifecycle.md) for details.
+
+A repair must finish within 5 minutes and can index up to 1,000,000 event IDs or about 256 MiB. If it exceeds a limit, or finds that unverified events were already deleted, `prepare()` throws and the new consumer does not start. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
 ### Finite-retention limitations
 
-Finite-retention mode is experimental. Use the default infinite mode where these limits are not acceptable.
+Finite-retention mode is experimental. If any of these limits is a problem, use the default mode.
 
-- **Completed events can be delivered again after a switch.** Kafka deletes whole log segments, so an event can outlive `retention.ms` by up to `segment.ms` (7 days by default) or longer, while its completion marker expires after `dedupWindow`. The SDK does not check `segment.ms`.
-- **Recovery can be blocked once events expire.** If a broker or topic is replaced, or no repair succeeded before the first expiry, repair and `GroupTransition` fail closed. Replication from the surviving Kafka to a replacement also fails. Run `RepairService` periodically, well within `retention.ms`; this does not cover replacement.
-- **A running consumer does not evict expired completion IDs.** At `maxCompletedEntries` (1,000,000 by default), `commit()` throws. Expired markers are removed only by `CompletionReplicator` while the group is stopped.
+- **Completed events can be delivered again after a switch.** Kafka deletes whole log segments, so an expired event stays as long as newer events share its segment. By default a segment can cover up to 7 days (`segment.ms`). If the completion history passes `dedupWindow` and is removed first, the event is processed again. The SDK does not check `segment.ms`.
+- **Recovery can be blocked once events start to expire.** If no repair finished before the first expiry, or a broker or topic was replaced, repair and switching stop with an error. Replication to the replacement also fails. Running `RepairService` well within `retention.ms` prevents the first case but not the second.
+- **A running consumer keeps expired completion history in memory.** At `maxCompletedEntries` (1,000,000 by default), `commit()` throws. To remove expired entries, stop the group and run `CompletionReplicator`.
 
 [Publisher settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [Consumer settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (Finite Retention)](adr/0001-finite-retention-and-completion-lifecycle.md) · [Dual-Host Runbook](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [Build tasks](build.gradle.kts)
 
