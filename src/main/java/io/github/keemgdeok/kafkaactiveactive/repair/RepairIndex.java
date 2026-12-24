@@ -40,7 +40,7 @@ final class RepairIndex {
             bytes += cost;
             missingOn[1 - side]++;
         } else {
-            requireMatch(entry, value, record.partition());
+            requireMatch(entry, value, record);
             if (!entry.present[side]) {
                 missingOn[side]--;
             }
@@ -66,7 +66,7 @@ final class RepairIndex {
         if (entry == null) {
             throw new RepairException(RepairException.Reason.LOG_CHANGED, "record was not in the captured index");
         }
-        requireMatch(entry, value, record.partition());
+        requireMatch(entry, value, record);
         if (!entry.present[source] || entry.present[1 - source]) {
             return null;
         }
@@ -79,7 +79,7 @@ final class RepairIndex {
     void copied(ConsumerRecord<byte[], byte[]> record, int target) {
         Value value = decode(record, config.maxEventBytes(), partitionCount);
         Entry entry = entries.get(value.id());
-        requireMatch(entry, value, record.partition());
+        requireMatch(entry, value, record);
         if (!entry.present[target]) {
             entry.present[target] = true;
             missingOn[target]--;
@@ -106,10 +106,11 @@ final class RepairIndex {
         }
     }
 
-    private static void requireMatch(Entry entry, Value value, int partition) {
-        if (entry.partition != partition || !Arrays.equals(entry.hash, value.hash())) {
+    private static void requireMatch(Entry entry, Value value, ConsumerRecord<byte[], byte[]> record) {
+        if (entry.partition != record.partition() || !Arrays.equals(entry.hash, value.hash())) {
             throw new RepairException(RepairException.Reason.CONFLICT,
-                    "same event ID has different key, payload or partition");
+                    "event ID reused with a different key, payload or partition: id=" + value.id()
+                            + ", partition=" + record.partition() + ", offset=" + record.offset());
         }
     }
 

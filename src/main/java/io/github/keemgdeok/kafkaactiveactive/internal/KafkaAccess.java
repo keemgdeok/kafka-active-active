@@ -3,18 +3,24 @@ package io.github.keemgdeok.kafkaactiveactive.internal;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.Config;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.admin.TopicDescription;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.LogTruncationException;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.TopicPartition;
@@ -60,6 +66,29 @@ public final class KafkaAccess implements AutoCloseable {
         values.put("default.api.timeout.ms", (int) apiTimeout.toMillis());
         return values;
     }
+
+    /**
+     * Returns the partitions whose log lost events below the given positions, even if new events reused those offsets.
+     * The consumer must use {@code auto.offset.reset=none}; its assignment is replaced.
+     */
+    public static Set<Integer> truncatedPartitions(KafkaConsumer<byte[], byte[]> consumer, String topic,
+                                                   Map<Integer, OffsetAndMetadata> positions,
+                                                   Supplier<Duration> timeout) {
+        var truncated = new HashSet<Integer>();
+        positions.forEach((partition, position) -> {
+            if (position.offset() == 0 || position.leaderEpoch().isEmpty()) { return; }
+            var topicPartition = new TopicPartition(topic, partition);
+            consumer.assign(List.of(topicPartition));
+            // Resolving a position first loads the leader epoch. Without it the client skips validation of the seek.
+            consumer.seekToBeginning(List.of(topicPartition));
+            consumer.position(topicPartition, timeout.get());
+            consumer.seek(topicPartition, position);
+            try { consumer.position(topicPartition, timeout.get()); }
+            catch (LogTruncationException lost) { truncated.add(partition); }
+        });
+        return truncated;
+    }
+
     public record TopicIdentity(LogIdentity identity, int partitionCount) {}
 
     public LogIdentity identity(String topic, long deadline, boolean business) {

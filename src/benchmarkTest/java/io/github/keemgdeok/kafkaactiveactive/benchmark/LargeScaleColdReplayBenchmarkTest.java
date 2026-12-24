@@ -66,7 +66,7 @@ class LargeScaleColdReplayBenchmarkTest {
         String topic = "bench-replay-" + entries + "-" + UUID.randomUUID();
         KAFKA.createTopic(topic, 2);
         var settings = new ConsumerSettings(topic, "bench-replay-group-" + entries + "-" + UUID.randomUUID(),
-                Duration.ofSeconds(15), 100, 1_000_000, 256L * 1024 * 1024, 4_096, Duration.ofMinutes(5));
+                Duration.ofSeconds(15), 100, Math.max(1_000_000, entries + 1), 256L * 1024 * 1024, 4_096, Duration.ofMinutes(5));
         createCompletionTopic(KAFKA.aProperties(), settings.completionTopic(), 2);
         createCompletionTopic(KAFKA.bProperties(), settings.completionTopic(), 2);
 

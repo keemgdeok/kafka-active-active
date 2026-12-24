@@ -92,6 +92,8 @@ class RepairServiceTest {
             assertEquals(2, a.records.size());
             assertEquals(1, b.records.size());
             assertEquals(RepairException.Reason.CONFLICT, repair.status().lastFailure().reason());
+            assertEquals("event ID reused with a different key, payload or partition: id=conflict, partition=1, offset=0",
+                    repair.status().lastFailure().message());
         }
     }
 

@@ -135,7 +135,7 @@ class CompletionMarkerTest {
         assertEquals(List.of(onlyA), merged.missingOn(1));
 
         var mismatch = assertThrows(IllegalStateException.class, () -> merged.add(conflict, 1));
-        assertEquals("completion ID/key/payload conflict", mismatch.getMessage());
+        assertEquals("completed event ID has a different key or payload: id=both, partition=0", mismatch.getMessage());
 
         var overflow = CompletionMarker.event(DeliveryWindowTest.record("fourth", "hello", 1, new byte[] {4}), 1_024);
         var capped = assertThrows(IllegalStateException.class, () -> merged.add(overflow, 0));

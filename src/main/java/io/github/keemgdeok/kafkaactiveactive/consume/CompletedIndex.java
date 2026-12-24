@@ -9,10 +9,11 @@ final class CompletedIndex {
     private final Map<String, CompletionMarker> entries = new HashMap<>();
     private long bytes;
     CompletedIndex(ConsumerSettings settings) { this.settings = settings; }
+    CompletionMarker find(String id) { return entries.get(id); }
     boolean contains(CompletionMarker marker) {
         CompletionMarker old = entries.get(marker.id());
         if (old == null) { return false; }
-        if (!old.matches(marker)) { throw new IllegalStateException("completion ID/key/payload conflict"); }
+        if (!old.matches(marker)) { throw marker.conflict(); }
         return true;
     }
     void apply(CompletionMarker.Decoded entry) {
@@ -38,9 +39,7 @@ final class CompletedIndex {
             entries.put(marker.id(), marker);
             bytes += cost;
         } else {
-            if (!existing.matches(marker)) {
-                throw new IllegalStateException("completion ID/key/payload conflict");
-            }
+            if (!existing.matches(marker)) { throw marker.conflict(); }
             if (!existing.hasTimestamp() || !marker.hasTimestamp()) {
                 if (existing.hasTimestamp()) { entries.put(marker.id(), marker); }
             } else if (marker.completedAtMillis() > existing.completedAtMillis()) {
@@ -59,7 +58,7 @@ final class CompletedIndex {
             if (!contains(marker)) {
                 var previous = extra.putIfAbsent(marker.id(), marker);
                 if (previous != null && !previous.matches(marker)) {
-                    throw new IllegalStateException("batch completion conflict");
+                    throw marker.conflict();
                 }
                 if (previous == null) { extraBytes += 192L + marker.id().length() * 2L; }
             }

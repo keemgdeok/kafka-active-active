@@ -41,6 +41,10 @@ public final class RepairCrashChild {
                                                                           RepairReport.LogBoundary peer) {
                 return delegate.readWatermarks(local, peer);
             }
+            @Override public java.util.Set<Integer> truncated(
+                    Map<Integer, org.apache.kafka.clients.consumer.OffsetAndMetadata> verified) {
+                return delegate.truncated(verified);
+            }
             @Override public void writeWatermarks(List<RepairWatermark> watermarks) {
                 delegate.writeWatermarks(watermarks);
                 CrashProcess.halt("FINITE_AFTER_WATERMARK_A");

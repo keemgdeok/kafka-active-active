@@ -3,6 +3,7 @@ package io.github.keemgdeok.kafkaactiveactive.repair;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
@@ -12,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BinaryOperator;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -21,6 +23,7 @@ import io.github.keemgdeok.kafkaactiveactive.internal.MetricsDispatch;
 import io.github.keemgdeok.kafkaactiveactive.metrics.SdkMetricsListener;
 import io.github.keemgdeok.kafkaactiveactive.replication.RetentionMode;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 
 /**
  * Bounded, full-history reconciliation between two independent Kafka deployments.
@@ -138,8 +141,19 @@ public final class RepairService implements AutoCloseable {
                 if (finite) {
                     var wmA = a.readWatermarks(initialA, initialB);
                     var wmB = b.readWatermarks(initialB, initialA);
-                    startA = verifiedStarts(initialA, wmA, wmB, partitionCount);
-                    startB = verifiedStarts(initialB, wmA, wmB, partitionCount);
+                    var verifiedA = verifiedPositions(initialA, wmA, wmB);
+                    var verifiedB = verifiedPositions(initialB, wmA, wmB);
+                    var truncated = new HashSet<>(a.truncated(verifiedA));
+                    truncated.addAll(b.truncated(verifiedB));
+                    if (!truncated.isEmpty()) {
+                        LOG.log(System.Logger.Level.WARNING,
+                                "repair {0} found verified events missing from partitions {1}; comparing them from offset 0",
+                                runId, truncated);
+                        verifiedA.keySet().removeAll(truncated);
+                        verifiedB.keySet().removeAll(truncated);
+                    }
+                    startA = starts(verifiedA, partitionCount);
+                    startB = starts(verifiedB, partitionCount);
                     verifyWithinWatermarks(initialA, startA, "A");
                     verifyWithinWatermarks(initialB, startB, "B");
                 } else {
@@ -203,19 +217,24 @@ public final class RepairService implements AutoCloseable {
         }
     }
 
-    private static Map<Integer, Long> verifiedStarts(RepairReport.LogBoundary side,
-                                                     Map<Integer, RepairWatermark> wmA,
-                                                     Map<Integer, RepairWatermark> wmB,
-                                                     int partitionCount) {
-        var starts = new java.util.HashMap<Integer, Long>(partitionCount);
-        for (int partition = 0; partition < partitionCount; partition++) {
-            var a = wmA.get(partition);
+    private static Map<Integer, OffsetAndMetadata> verifiedPositions(RepairReport.LogBoundary side,
+                                                                     Map<Integer, RepairWatermark> wmA,
+                                                                     Map<Integer, RepairWatermark> wmB) {
+        var older = Comparator.comparingLong(OffsetAndMetadata::offset)
+                .thenComparing(position -> position.leaderEpoch().orElseThrow());
+        var positions = new java.util.HashMap<Integer, OffsetAndMetadata>();
+        wmA.forEach((partition, a) -> {
             var b = wmB.get(partition);
-            long verified = (a != null && b != null)
-                    ? Math.min(a.endFor(side), b.endFor(side))
-                    : 0L;
-            starts.put(partition, verified);
-        }
+            if (b != null) {
+                positions.put(partition, BinaryOperator.minBy(older).apply(a.positionFor(side), b.positionFor(side)));
+            }
+        });
+        return positions;
+    }
+
+    private static Map<Integer, Long> starts(Map<Integer, OffsetAndMetadata> verified, int partitionCount) {
+        var starts = new java.util.HashMap<>(zeros(partitionCount));
+        verified.forEach((partition, position) -> starts.put(partition, position.offset()));
         return Map.copyOf(starts);
     }
 

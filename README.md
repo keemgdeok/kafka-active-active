@@ -223,7 +223,11 @@ docker compose -f infra/compose.yaml down
 
 Retry `UNKNOWN` with the same ID, key, and payload. Resolve the cause of `REJECTED` before retrying.
 
+Never reuse an event ID for different content. The publisher does not check for this, so both events can return `CONFIRMED`. The consumer, repair, and switching then stop at the second one and cannot get past it. The exception gives its event ID, partition, and offset. The SDK cannot skip or remove such a record, so recovery means moving to a new topic.
+
 `commit()` returns a [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java). `CONFIRMED` means the completion history was confirmed on both sides, and `LOCAL_ONLY` means it was confirmed only on the Kafka being read. On `UNKNOWN`, close the consumer and reopen the same group on the same Kafka.
+
+The consumer holds the whole completion history in memory, in the default mode too. At `maxCompletedEntries` (1,000,000 by default) or `maxCompletedBytes`, `commit()` throws. Raise both limits, and the heap, before the topic reaches them.
 
 If the process stops before completion is recorded, the same event can be processed again. Faults and recovery can also cause duplicate records and change the order within a key.
 
@@ -241,11 +245,13 @@ To switch a consumer group to the other Kafka:
 2. Make sure both Kafkas are reachable, then call `GroupTransition.prepare()`. It fills in missing events and completion history.
 3. Call `startTarget()` to start consuming from the new Kafka. Completed events are skipped.
 
+If a broker loses the end of its log, for example in a power failure, new events reuse the lost offsets. A consumer whose stored offset was in the lost part throws `LogTruncationException` from `poll()` instead of skipping those events. To recover, switch the group with the steps above. The same Kafka can be the target if the other one is passed as the source. Offsets committed by `0.5.1` or earlier are not checked until the next commit on that partition.
+
 Each Kafka keeps its own offsets, so they are not carried over. [Transition example](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
 In the default mode, `prepare()` reads both logs from the beginning and sets the new Kafka's offsets to 0, so switching takes longer as events accumulate. In finite-retention mode it reads from the last verified position and starts consuming from the events that are still retained. See [ADR-0001](adr/0001-finite-retention-and-completion-lifecycle.md) for details.
 
-A repair must finish within 5 minutes and can index up to 1,000,000 event IDs or about 256 MiB. If it exceeds a limit, or finds that unverified events were already deleted, `prepare()` throws and the new consumer does not start. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+A repair must finish within 5 minutes and can index up to 1,000,000 event IDs or about 256 MiB. `prepare()` raises these index limits to `maxCompletedEntries` and `maxCompletedBytes` when those are higher. If it exceeds a limit, or finds that unverified events were already deleted, `prepare()` throws and the new consumer does not start. [Repair defaults](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
 ### Finite-retention limitations
 
@@ -255,6 +261,6 @@ Finite-retention mode is experimental. If any of these limits is a problem, use 
 - **Recovery can be blocked once events start to expire.** If no repair finished before the first expiry, or a broker or topic was replaced, repair and switching stop with an error. Replication to the replacement also fails. Running `RepairService` well within `retention.ms` prevents the first case but not the second.
 - **A running consumer keeps expired completion history in memory.** At `maxCompletedEntries` (1,000,000 by default), `commit()` throws. To remove expired entries, stop the group and run `CompletionReplicator`.
 
-[Publisher settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [Consumer settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [ADR-0001 (Finite Retention)](adr/0001-finite-retention-and-completion-lifecycle.md) · [Dual-Host Runbook](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [Build tasks](build.gradle.kts)
+[Publisher settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [Consumer settings](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [Design decisions](adr) · [Dual-Host Runbook](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [Build tasks](build.gradle.kts)
 
 [Issues](https://github.com/keemgdeok/kafka-active-active/issues) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)

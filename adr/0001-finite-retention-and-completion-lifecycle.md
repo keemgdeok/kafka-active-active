@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-17
+- **Revised:** 2026-12-24, corrected where the text differed from the implementation. Leader-epoch checks of stored positions are in [ADR-0003](0003-detect-lost-log-tails-with-leader-epochs.md).
 - **Issue:** [#32](https://github.com/keemgdeok/kafka-active-active/issues/32)
 - **Follow-up Implementation Issues:** [#42](https://github.com/keemgdeok/kafka-active-active/issues/42), [#43](https://github.com/keemgdeok/kafka-active-active/issues/43), [#44](https://github.com/keemgdeok/kafka-active-active/issues/44) (`v0.5.0`)
 
@@ -36,11 +37,11 @@ We adopt **Option A: Pure Kafka Finite Retention with Generation-Scoped Incremen
    - Persist verified repair convergence watermarks in an internal compacted Kafka topic per business topic:
      - Name: `__kaa_repair_watermark_<sha256(topic)>`
      - Topology: `RF=1`, same even partition count (`2..256`) as the business topic, `cleanup.policy=compact`, `retention.ms=-1`, `retention.bytes=-1`.
-   - Record key: `(sourceClusterId, sourceTopicId, targetClusterId, targetTopicId, partition)` encoded deterministically so watermarks are strictly isolated to a specific `(LogIdentity A, LogIdentity B)` pair.
-   - Record value (versioned): `(version=1, verifiedSourceEndExclusive, verifiedTargetEndExclusive, sourceLeaderEpoch, targetLeaderEpoch, verifiedAtEpochMillis)`.
-   - After `RepairService.runOnce()` finishes copying missing events and re-verifying both boundaries (`boundaryA`, `boundaryB`), it writes the new watermark for each partition to both clusters (best-effort peer write, required local write; the conservative minimum across readable watermarks is used on the next run).
+   - Record key: `(firstClusterId, firstTopicId, secondClusterId, secondTopicId, partition)`, ordered by cluster ID so both repair directions share one key, so watermarks are strictly isolated to a specific `(LogIdentity A, LogIdentity B)` pair.
+   - Record value (versioned): `(version=1, firstEndExclusive, secondEndExclusive, firstLeaderEpoch, secondLeaderEpoch, verifiedAtEpochMillis)`.
+   - After `RepairService.runOnce()` finishes copying missing events and re-verifying both boundaries (`boundaryA`, `boundaryB`), it writes the new watermark for each partition to both clusters. Both writes are required: if either fails, the run fails.
    - On subsequent runs in finite-retention mode:
-     - Let `W_p` be the highest verified `end` offset (exclusive) for partition `p` under the exact current `(LogIdentity A, LogIdentity B)` pair (`W_p = 0` if no watermark exists yet for this pair).
+     - Let `W_p` be the verified `end` offset (exclusive) for partition `p` under the exact current `(LogIdentity A, LogIdentity B)` pair. It is the lower of the two stored copies, or `0` if either copy is missing.
      - `RepairService` scans only `[W_p, boundaryEnd_p)` instead of `[0, boundaryEnd_p)`.
      - Kafka retention may advance `beginningOffset_p > 0` **if and only if** `beginningOffset_p <= W_p`.
      - If `beginningOffset_p > W_p`, unverified history may have been evicted before convergence; `RepairService` **fails closed** with `RepairException.Reason.LOG_CHANGED`.
@@ -53,7 +54,7 @@ We adopt **Option A: Pure Kafka Finite Retention with Generation-Scoped Incremen
        (with a conservative minimum buffer, e.g. 5 minutes, verified against both clusters' topic `retention.ms` configs via `Admin.describeConfigs`).
      - Why this direction of inequality is mandatory: if a business record can still exist on either broker (`age <= retention.ms`), its completion marker **must not** be expired yet; otherwise a failover replay could redeliver an already-completed event.
    - When `dedupWindow` is configured:
-     - `CompletionReplicator` (and an explicit maintenance sweep when the group is stopped, or background compaction sweep) emits Kafka tombstones (`key = eventId`, `value = null`) strictly for markers with `completedAtEpochMillis < now - dedupWindow` **and** after verifying that the business topic's `retention.ms` is finite (`> 0`) and satisfies the window invariant.
+     - `CompletionReplicator`, run while the group is stopped (`GroupTransition.prepare()` runs it too), emits Kafka tombstones (`key = eventId`, `value = null`) strictly for markers with `completedAtEpochMillis < now - dedupWindow` **and** after verifying that the business topic's `retention.ms` is finite (`> 0`) and satisfies the window invariant.
      - `CompletionMarker.decode` ignores tombstones **only** when finite-window mode is explicitly enabled; default infinite-history mode continues to fail closed on any tombstone.
    - Result: both Kafka's compacted completion topic and JVM `CompletedIndex` heap stay bounded to the active `dedupWindow` (typically hours/days of traffic rather than infinite cumulative history).
 
@@ -61,9 +62,9 @@ We adopt **Option A: Pure Kafka Finite Retention with Generation-Scoped Incremen
    - In default infinite-history mode, `GroupTransition.Prepared.startTarget()` continues to reset target consumer offsets to `0` on every partition.
    - In finite-retention mode, resetting to `0` is both invalid (when `beginningOffset > 0`) and slow (O(total history)).
    - Instead, `GroupTransition.prepare()` computes a safe per-partition resume offset on the target cluster:
-     - Capture the target cluster's `beginningOffset_p` and `endOffset_p` alongside the verified repair watermark `W_p` and the source group's committed offsets / completion boundary.
-     - Set the target group's starting offset on partition `p` to `targetBeginningOffset_p` (or a strictly proven converged prefix offset whose events are all guaranteed either completed or older than `dedupWindow`), while verifying that no uncompleted event in `[targetBeginningOffset_p, endOffset_p)` is skipped.
-     - On `startTarget()`, `ActiveKafkaConsumer` replays only live (non-tombstoned) completion markers within `dedupWindow`, filters already-completed IDs in `[resumeOffset_p, endOffset_p)`, and resumes normal delivery.
+     - Capture the target cluster's `beginningOffset_p` and `endOffset_p` after repair.
+     - Start partition `p` at `targetBeginningOffset_p`, or at the target group's own committed offset if that is higher and was committed for the same input topic and completion topic.
+     - On `startTarget()`, `ActiveKafkaConsumer` replays the live (non-tombstoned) completion markers, filters already-completed IDs in `[resumeOffset_p, endOffset_p)`, and resumes normal delivery.
 
 ---
 
@@ -94,10 +95,11 @@ Introducing an external shared store violates the fundamental scope of `kafka-ac
 | `businessTopic.retention.ms == -1` while `dedupWindow` is set | **Fail closed** (`IllegalArgumentException` / `INVALID_TOPOLOGY`) | Infinite business retention with finite completion dedup would allow failover replay of completed events whose markers already expired. |
 | `dedupWindow < businessTopic.retention.ms + clockSkewBuffer` | **Fail closed** (`IllegalArgumentException` / `INVALID_TOPOLOGY`) | Guarantees completion markers outlive every physical record retained on either broker. |
 | Cluster or topic recreated (`LogIdentity` changes) | **Watermark ignored (treated as `0`)**, full scan from `beginningOffset == 0` required on the recreated side | Old offset watermarks cannot apply to a new topic generation (`topicId` or `clusterId`). |
-| Leader epoch regression or unexpected change during run | **Fail closed** (`LOG_CHANGED`) | Preserves existing truncation/divergence detection. |
+| Leader epoch changes during a run | **Fail closed** (`LOG_CHANGED`) | The captured boundary may no longer describe the same log. |
+| Events below a watermark were lost since the last run | **Watermark ignored on both sides (treated as `0`)** | The stored offsets now hold different events. See [ADR-0003](0003-detect-lost-log-tails-with-leader-epochs.md). |
 | Crash after emitting some tombstones during expiry sweep | **Safe & idempotent** | Tombstoning is idempotent per `eventId`; remaining expired markers are tombstoned on the next sweep. |
 | Unexpected tombstone in default infinite-history mode | **Fail closed** (`IllegalStateException`) | Existing `v0.3.x` contract remains unchanged unless finite-window mode is explicitly opted into. |
-| Clock skew between consumer hosts when computing expiry | Mitigated by `clockSkewBuffer` + conservative `min(brokerTime, localTime)` or broker log append timestamp (`record.timestamp()` on `LOG_APPEND_TIME` / completion record `CREATE_TIME` + buffer) | Prevents premature marker expiry due to single-host clock drift. |
+| Clock skew between consumer hosts when computing expiry | Tolerated up to `clockSkewBuffer` (5 minutes by default) | Completion and expiry times both come from consumer host clocks. Larger skew can expire a marker early. |
 
 ---
 
@@ -112,9 +114,9 @@ When operators explicitly opt into finite-retention mode:
 
 ---
 
-## 6. Follow-up Implementation Plan (`v0.5.0`)
+## 6. Implementation (`v0.5.0`)
 
-Implementation is split into three independently verifiable issues under Milestone `v0.5.0 — Finite-Retention & Incremental Recovery`:
+Implementation was split into three independently verifiable issues under Milestone `v0.5.0 — Finite-Retention & Incremental Recovery`:
 
 1. **[#42](https://github.com/keemgdeok/kafka-active-active/issues/42)** — Generation-scoped convergence watermarks (`__kaa_repair_watermark_<hash>`) and incremental `RepairService` scanning with fail-closed `beginningOffset <= W_p` enforcement.
 2. **[#43](https://github.com/keemgdeok/kafka-active-active/issues/43)** — `v2` timestamped completion markers, opt-in `dedupWindow` validation (`dedupWindow >= retention.ms + buffer`), and explicit tombstone expiry on `__kaa_completed_<hash>`.

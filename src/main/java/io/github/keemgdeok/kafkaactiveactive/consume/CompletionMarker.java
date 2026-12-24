@@ -45,6 +45,11 @@ record CompletionMarker(String id, int partition, byte[] hash, long completedAtM
         return partition == other.partition && Arrays.equals(hash, other.hash);
     }
 
+    IllegalStateException conflict() {
+        return new IllegalStateException("completed event ID has a different key or payload: id=" + id
+                + ", partition=" + partition);
+    }
+
     static CompletionMarker event(ConsumerRecord<byte[], byte[]> record, int maxBytes) {
         return event(record, maxBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
     }
