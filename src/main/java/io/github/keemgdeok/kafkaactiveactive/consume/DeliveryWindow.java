@@ -10,21 +10,22 @@ import io.github.keemgdeok.kafkaactiveactive.internal.EventCodec;
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 
 final class DeliveryWindow {
     private final List<ConsumerRecord<byte[], byte[]>> raw;
     private final Map<String, CompletionMarker> identities = new LinkedHashMap<>();
     private final List<CompletionMarker> rawIdentities = new ArrayList<>();
-    private final Map<Integer, Long> ends;
+    private final Map<Integer, OffsetAndMetadata> ends;
     private final CompletedIndex completed;
     private final Batch batch;
 
-    DeliveryWindow(List<ConsumerRecord<byte[], byte[]>> raw, Map<Integer, Long> ends,
+    DeliveryWindow(List<ConsumerRecord<byte[], byte[]>> raw, Map<Integer, OffsetAndMetadata> ends,
                    CompletedIndex completed, int maxEventBytes) {
         this(raw, ends, completed, maxEventBytes, EventConstraints.DEFAULT_PARTITION_COUNT);
     }
 
-    DeliveryWindow(List<ConsumerRecord<byte[], byte[]>> raw, Map<Integer, Long> ends,
+    DeliveryWindow(List<ConsumerRecord<byte[], byte[]>> raw, Map<Integer, OffsetAndMetadata> ends,
                    CompletedIndex completed, int maxEventBytes, int partitionCount) {
         EventConstraints.validatePartitionCount(partitionCount);
         this.raw = List.copyOf(raw);
@@ -40,7 +41,11 @@ final class DeliveryWindow {
             var marker = CompletionMarker.event(record, maxEventBytes, partitionCount);
             rawIdentities.add(marker);
             var old = identities.putIfAbsent(marker.id(), marker);
-            if (old != null && !old.matches(marker)) { throw new IllegalStateException("batch ID content conflict"); }
+            var known = old != null ? old : completed.find(marker.id());
+            if (known != null && !known.matches(marker)) {
+                throw new IllegalStateException("event ID reused with a different key or payload: id=" + marker.id()
+                        + ", partition=" + record.partition() + ", offset=" + record.offset());
+            }
             if (!completed.contains(marker) && old == null) {
                 deliveries.add(new Batch.Delivery(EventCodec.event(record, maxEventBytes, partitionCount),
                         record.partition(), record.offset()));
@@ -59,16 +64,16 @@ final class DeliveryWindow {
             selected.put(delivery.event().eventId(), identities.get(delivery.event().eventId()));
         }
         completed.reserve(selected.values());
-        Map<Integer, Long> next = new HashMap<>();
+        Map<Integer, OffsetAndMetadata> next = new HashMap<>();
         raw.forEach(record -> next.put(record.partition(), ends.get(record.partition())));
-        Map<Integer, Long> rewind = new HashMap<>();
+        Map<Integer, OffsetAndMetadata> rewind = new HashMap<>();
         for (int i = 0; i < raw.size(); i++) {
             var record = raw.get(i);
             if (rewind.containsKey(record.partition())) { continue; }
             var marker = rawIdentities.get(i);
             if (!completed.contains(marker) && !selected.containsKey(marker.id())) {
-                next.put(record.partition(), record.offset());
-                rewind.put(record.partition(), record.offset());
+                next.put(record.partition(), at(record));
+                rewind.put(record.partition(), at(record));
             }
         }
         Map<Integer, List<CompletionMarker>> markers = new HashMap<>();
@@ -76,11 +81,15 @@ final class DeliveryWindow {
         return new Plan(Map.copyOf(next), Map.copyOf(rewind), markers);
     }
 
-    Map<Integer, Long> beginnings() {
-        Map<Integer, Long> starts = new HashMap<>();
-        raw.forEach(record -> starts.merge(record.partition(), record.offset(), Math::min));
+    Map<Integer, OffsetAndMetadata> beginnings() {
+        Map<Integer, OffsetAndMetadata> starts = new HashMap<>();
+        raw.forEach(record -> starts.putIfAbsent(record.partition(), at(record)));
         return starts;
     }
 
-    record Plan(Map<Integer, Long> next, Map<Integer, Long> rewind, Map<Integer, List<CompletionMarker>> markers) {}
+    private static OffsetAndMetadata at(ConsumerRecord<byte[], byte[]> record) {
+        return new OffsetAndMetadata(record.offset(), record.leaderEpoch(), "");
+    }
+
+    record Plan(Map<Integer, OffsetAndMetadata> next, Map<Integer, OffsetAndMetadata> rewind, Map<Integer, List<CompletionMarker>> markers) {}
 }

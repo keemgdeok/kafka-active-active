@@ -148,12 +148,12 @@ public final class CompletionReplicator {
             }
             CompletionMarker sameSide = existing.get(side);
             if (sameSide != null && !sameSide.matches(marker)) {
-                throw new IllegalStateException("completion ID/key/payload conflict");
+                throw marker.conflict();
             }
             if (settings.dedupWindow() == null) {
                 CompletionMarker peerSide = existing.get(1 - side);
                 if (peerSide != null && !peerSide.matches(marker)) {
-                    throw new IllegalStateException("completion ID/key/payload conflict");
+                    throw marker.conflict();
                 }
             }
             existing.set(side, mergeTimestamp(sameSide, marker));
@@ -162,7 +162,7 @@ public final class CompletionReplicator {
         void verifyCrossClusterConsistency() {
             for (var entry : entries.values()) {
                 if (entry.marker0 != null && entry.marker1 != null && !entry.marker0.matches(entry.marker1)) {
-                    throw new IllegalStateException("completion ID/key/payload conflict");
+                    throw entry.marker0.conflict();
                 }
             }
         }

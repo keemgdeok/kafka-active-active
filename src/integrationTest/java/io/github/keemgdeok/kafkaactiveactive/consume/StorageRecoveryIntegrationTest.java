@@ -140,7 +140,7 @@ class StorageRecoveryIntegrationTest {
             finally { replacement.stop(); }
         }
     }
-    private static void pin(KafkaContainer kafka, int port) {
+    static void pin(KafkaContainer kafka, int port) {
         kafka.withCreateContainerCmdModifier(command -> command.getHostConfig().withPortBindings(
                 new PortBinding(Ports.Binding.bindPort(port), new ExposedPort(9092))));
     }

@@ -3,10 +3,12 @@ package io.github.keemgdeok.kafkaactiveactive.repair;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 
 interface RepairLog extends AutoCloseable {
     RepairReport.LogBoundary capture();
@@ -34,6 +36,9 @@ interface RepairLog extends AutoCloseable {
                                                          RepairReport.LogBoundary peer) {
         return Map.of();
     }
+
+    /** Partitions that lost events below the verified positions. */
+    default Set<Integer> truncated(Map<Integer, OffsetAndMetadata> verified) { return Set.of(); }
 
     default void writeWatermarks(List<RepairWatermark> watermarks) {}
 

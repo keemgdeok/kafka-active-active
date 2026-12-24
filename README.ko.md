@@ -223,7 +223,11 @@ docker compose -f infra/compose.yaml down
 
 `UNKNOWN`이면 같은 ID, key, payload로 다시 보낸다. `REJECTED`는 원인을 해결하고 다시 보낸다.
 
+이미 쓴 이벤트 ID를 다른 내용에 다시 쓰면 안 된다. Publisher는 이를 검사하지 않으므로 두 이벤트 모두 `CONFIRMED`를 받을 수 있다. 그 뒤 소비, 복구, 전환은 두 번째 이벤트에서 멈추고 더 진행하지 못한다. 예외 메시지에 이벤트 ID, 파티션, offset이 나온다. SDK에는 이런 레코드를 건너뛰거나 지우는 기능이 없어서 새 토픽으로 옮겨야 한다.
+
 소비 결과는 `commit()`이 반환하는 [CommitResult](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/CommitResult.java)로 확인한다. `CONFIRMED`는 완료 이력이 양쪽에 저장된 것을 확인했다는 뜻이고, `LOCAL_ONLY`는 지금 읽는 Kafka에서만 확인했다는 뜻이다. `UNKNOWN`이면 Consumer를 닫고 같은 Kafka에서 같은 그룹으로 다시 연다.
+
+Consumer는 기본 모드에서도 완료 이력 전체를 메모리에 둔다. `maxCompletedEntries`(기본 100만 개)나 `maxCompletedBytes`에 이르면 `commit()`이 예외를 던진다. 토픽이 한도에 이르기 전에 두 값과 힙 크기를 늘려야 한다.
 
 완료 이력을 저장하기 전에 프로세스가 멈추면 같은 이벤트를 다시 처리할 수 있다. 장애나 복구 중에는 레코드가 중복되거나 같은 key의 순서가 바뀔 수도 있다.
 
@@ -241,11 +245,13 @@ docker compose -f infra/compose.yaml down
 2. 양쪽 Kafka에 모두 접속되는지 확인하고 `GroupTransition.prepare()`를 호출한다. 빠진 이벤트와 완료 이력이 채워진다.
 3. `startTarget()`으로 새 Kafka에서 소비를 시작한다. 이미 완료한 이벤트는 건너뛴다.
 
+정전 등으로 브로커가 로그 끝부분을 잃으면 새 이벤트가 잃어버린 offset을 다시 쓴다. 저장해 둔 offset이 그 구간에 있던 Consumer는 새 이벤트를 건너뛰지 않고 `poll()`에서 `LogTruncationException`을 던진다. 이때는 위 순서로 그룹을 전환해 복구한다. 반대쪽 Kafka를 source로 넘기면 같은 Kafka로도 전환할 수 있다. `0.5.1` 이하에서 커밋한 offset은 그 파티션에서 다음 커밋이 있을 때까지 검사하지 못한다.
+
 offset은 Kafka마다 따로 관리하므로 옮겨지지 않는다. [전환 예제](demo/src/main/java/io/github/keemgdeok/kafkaactiveactive/demo/DemoMain.java)
 
 기본 모드에서는 `prepare()`가 양쪽 로그를 처음부터 읽고, 새 Kafka의 offset을 0으로 맞춘다. 이벤트가 쌓일수록 전환이 오래 걸린다. 유한 보존 모드에서는 지난번에 확인한 위치부터 읽고, 아직 남아 있는 이벤트부터 소비한다. 자세한 동작은 [ADR-0001](adr/0001-finite-retention-and-completion-lifecycle.md)에 있다.
 
-복구는 5분 안에 끝나야 하며, 한 번에 이벤트 ID 100만 개 또는 메모리 약 256 MiB까지 다룬다. 한도를 넘거나 확인하지 않은 이벤트가 이미 삭제됐다면 `prepare()`가 예외를 던지고 새 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
+복구는 5분 안에 끝나야 하며, 한 번에 이벤트 ID 100만 개 또는 메모리 약 256 MiB까지 다룬다. `maxCompletedEntries`와 `maxCompletedBytes`가 이보다 크면 `prepare()`는 그 값을 한도로 쓴다. 한도를 넘거나 확인하지 않은 이벤트가 이미 삭제됐다면 `prepare()`가 예외를 던지고 새 Consumer는 시작되지 않는다. [복구 기본값](src/main/java/io/github/keemgdeok/kafkaactiveactive/repair/RepairConfig.java)
 
 ### 유한 보존 모드의 한계
 
@@ -255,6 +261,6 @@ offset은 Kafka마다 따로 관리하므로 옮겨지지 않는다. [전환 예
 - **이벤트가 만료되기 시작하면 복구하지 못할 수 있다.** 첫 만료 전에 복구를 한 번도 마치지 못했거나 브로커나 토픽을 새것으로 교체했다면, 복구와 전환이 오류를 내고 중단된다. 교체한 Kafka로 가는 복제도 실패한다. `RepairService`를 `retention.ms`보다 충분히 짧은 주기로 실행하면 첫 번째 경우는 막을 수 있지만, 교체한 경우는 해결되지 않는다.
 - **Consumer가 실행되는 동안에는 만료된 완료 이력도 메모리에 남는다.** `maxCompletedEntries`(기본 100만 개)에 이르면 `commit()`이 예외를 던진다. 만료된 이력을 지우려면 소비 그룹을 멈추고 `CompletionReplicator`를 실행해야 한다.
 
-[발행 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [소비 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [유한 보존 설계(ADR-0001)](adr/0001-finite-retention-and-completion-lifecycle.md) · [호스트 두 대에서 검증하기](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [빌드 작업](build.gradle.kts)
+[발행 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/publish/PublishConfig.java) · [소비 설정](src/main/java/io/github/keemgdeok/kafkaactiveactive/consume/ConsumerSettings.java) · [설계 결정(ADR)](adr) · [호스트 두 대에서 검증하기](infra/dual-host/README.md) · [CI](.github/workflows/ci.yml) · [빌드 작업](build.gradle.kts)
 
 [이슈](https://github.com/keemgdeok/kafka-active-active/issues) · [기여 가이드](CONTRIBUTING.md) · [Apache-2.0](LICENSE)

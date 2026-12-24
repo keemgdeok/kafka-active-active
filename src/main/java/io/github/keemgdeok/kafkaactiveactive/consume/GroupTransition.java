@@ -53,11 +53,7 @@ public final class GroupTransition {
             requireStoppedGroups(source, target);
         }
         RepairReport data;
-        var defaults = RepairConfig.defaults(settings.topic());
-        var repairSettings = new RepairConfig(defaults.topic(), defaults.runTimeout(), defaults.interval(),
-                defaults.maxIndexEntries(), defaults.maxIndexBytes(), settings.maxEventBytes(),
-                settings.retentionMode());
-        try (var repair = new RepairService(repairSettings, sourceProperties, targetProperties, metrics)) {
+        try (var repair = new RepairService(repairConfig(settings), sourceProperties, targetProperties, metrics)) {
             data = repair.runOnce();
         }
         var completions = new CompletionReplicator(settings, sourceProperties, targetProperties).runOnce();
@@ -77,6 +73,15 @@ public final class GroupTransition {
             var targetResumeOffsets = target.safeResumeOffsets(targetBoundary, data.clusterB());
             return new Prepared(data, completions, sourceBoundary, targetBoundary, targetResumeOffsets);
         }
+    }
+
+    /** Repair indexes every event in the log, not only completed ones, so lower consumer limits do not lower its own. */
+    static RepairConfig repairConfig(ConsumerSettings settings) {
+        var defaults = RepairConfig.defaults(settings.topic());
+        return new RepairConfig(defaults.topic(), defaults.runTimeout(), defaults.interval(),
+                Math.max(defaults.maxIndexEntries(), settings.maxCompletedEntries()),
+                Math.max(defaults.maxIndexBytes(), settings.maxCompletedBytes()),
+                settings.maxEventBytes(), settings.retentionMode());
     }
 
     private void requireProcessStop() {

@@ -423,19 +423,32 @@ final class CompletionLedger implements AutoCloseable {
             return computeResumeOffsets(partitionCount, false, "", targetDataBoundary, Map.of());
         }
         String expectedMetadata = "kaa-ledger=" + boundary.topicId() + ";input=" + targetDataBoundary.topicId();
+        var existing = committedOffsets(expectedMetadata);
+        if (!existing.isEmpty()) {
+            var config = readerProperties(settings, properties);
+            config.put("auto.offset.reset", "none");
+            try (var reader = new KafkaConsumer<byte[], byte[]>(config)) {
+                existing.keySet().removeAll(KafkaAccess.truncatedPartitions(
+                        reader, settings.topic(), existing, settings::operationTimeout));
+            }
+        }
+        return computeResumeOffsets(partitionCount, true, expectedMetadata, targetDataBoundary, existing);
+    }
+
+    private Map<Integer, OffsetAndMetadata> committedOffsets(String expectedMetadata) {
         Map<Integer, OffsetAndMetadata> existing = new java.util.HashMap<>();
         try {
             var groupOffsets = await(admin.listConsumerGroupOffsets(settings.groupId()).partitionsToOffsetAndMetadata());
             for (int partition = 0; partition < partitionCount; partition++) {
                 var offset = groupOffsets.get(new TopicPartition(settings.topic(), partition));
-                if (offset != null) { existing.put(partition, offset); }
+                if (offset != null && expectedMetadata.equals(offset.metadata())) { existing.put(partition, offset); }
             }
         } catch (IllegalStateException failure) {
             if (!(rootCause(failure) instanceof org.apache.kafka.common.errors.GroupIdNotFoundException)) {
                 throw failure;
             }
         }
-        return computeResumeOffsets(partitionCount, true, expectedMetadata, targetDataBoundary, existing);
+        return existing;
     }
 
     static Map<Integer, Long> computeResumeOffsets(int partitionCount, boolean finiteWindow,
@@ -488,13 +501,17 @@ final class CompletionLedger implements AutoCloseable {
         requireGroupStopped();
         verify(boundary);
         String metadata = "kaa-ledger=" + boundary.topicId() + ";input=" + businessTopicId();
+        var existing = committedOffsets(metadata);
         var offsets = new java.util.HashMap<TopicPartition, OffsetAndMetadata>(partitionCount);
         for (int partition = 0; partition < partitionCount; partition++) {
             Long resume = targetOffsets.get(partition);
             if (resume == null || resume < 0) {
                 throw new IllegalStateException("missing or negative target resume offset for partition " + partition);
             }
-            offsets.put(new TopicPartition(settings.topic(), partition), new OffsetAndMetadata(resume, metadata));
+            var committed = existing.get(partition);
+            // Keep a reused offset as stored: its leader epoch is what detects a later loss of the log tail.
+            offsets.put(new TopicPartition(settings.topic(), partition),
+                    committed != null && committed.offset() == resume ? committed : new OffsetAndMetadata(resume, metadata));
         }
         await(admin.alterConsumerGroupOffsets(settings.groupId(), offsets).all());
     }

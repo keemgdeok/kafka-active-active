@@ -4,9 +4,11 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 
 import io.github.keemgdeok.kafkaactiveactive.internal.EventConstraints;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.ProducerRecord;
 
 /**
@@ -67,12 +69,12 @@ record RepairWatermark(String firstClusterId, String firstTopicId,
                 .getBytes(StandardCharsets.UTF_8);
     }
 
-    long endFor(RepairReport.LogBoundary side) {
+    OffsetAndMetadata positionFor(RepairReport.LogBoundary side) {
         if (firstClusterId.equals(side.clusterId()) && firstTopicId.equals(side.topicId())) {
-            return firstEnd;
+            return new OffsetAndMetadata(firstEnd, Optional.of(firstEpoch), "");
         }
         if (secondClusterId.equals(side.clusterId()) && secondTopicId.equals(side.topicId())) {
-            return secondEnd;
+            return new OffsetAndMetadata(secondEnd, Optional.of(secondEpoch), "");
         }
         throw new IllegalArgumentException("watermark does not match log identity: " + side.clusterId());
     }

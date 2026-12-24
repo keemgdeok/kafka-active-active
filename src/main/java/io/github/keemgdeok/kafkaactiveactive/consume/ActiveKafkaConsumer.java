@@ -61,7 +61,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
     private Batch empty = new Batch(List.of());
     private boolean closed;
     private String fatal;
-    private final Map<Integer, Long> pendingSkipOffsets = new HashMap<>();
+    private final Map<Integer, OffsetAndMetadata> pendingSkipOffsets = new HashMap<>();
     private long pendingSkipRecords;
     private long skipCommitTransactions;
     private long filtered;
@@ -143,7 +143,8 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         if (outstanding != null) { throw new IllegalStateException("commit or close the outstanding batch before polling"); }
         try {
             var records = new ArrayList<org.apache.kafka.clients.consumer.ConsumerRecord<byte[], byte[]>>();
-            input.poll(timeout).forEach(records::add);
+            var polled = input.poll(timeout);
+            polled.forEach(records::add);
             if (records.isEmpty()) {
                 if (!pendingSkipOffsets.isEmpty()) {
                     flushPendingSkipOffsets();
@@ -156,10 +157,8 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             if (System.nanoTime() - lastIdentityCheckNanos >= IDLE_IDENTITY_CHECK_INTERVAL_NANOS) {
                 verifyInputIdentity();
             }
-            Map<Integer, Long> ends = new HashMap<>();
-            for (TopicPartition partition : input.assignment()) {
-                ends.put(partition.partition(), input.position(partition, settings.operationTimeout()));
-            }
+            Map<Integer, OffsetAndMetadata> ends = new HashMap<>();
+            polled.nextOffsets().forEach((partition, next) -> ends.put(partition.partition(), next));
             outstanding = new DeliveryWindow(records, ends, completed, settings.maxEventBytes(), partitionCount);
             filtered += outstanding.filtered();
             if (outstanding.batch().isEmpty()) {
@@ -202,7 +201,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             throw new IllegalArgumentException("no matching outstanding batch");
         }
         DeliveryWindow.Plan plan = outstanding.plan(batch);
-        Map<Integer, Long> offsetsToCommit = new HashMap<>(pendingSkipOffsets);
+        Map<Integer, OffsetAndMetadata> offsetsToCommit = new HashMap<>(pendingSkipOffsets);
         offsetsToCommit.putAll(plan.next());
         Set<String> local = new HashSet<>();
         List<CompletionMarker> committedMarkers = new ArrayList<>();
@@ -233,7 +232,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
 
     private void flushPendingSkipOffsets() {
         if (pendingSkipOffsets.isEmpty()) { return; }
-        Map<Integer, Long> toCommit = Map.copyOf(pendingSkipOffsets);
+        Map<Integer, OffsetAndMetadata> toCommit = Map.copyOf(pendingSkipOffsets);
         try {
             commitPartitions(toCommit, Map.of(), new HashSet<>(), new ArrayList<>());
             skipCommitTransactions += toCommit.size();
@@ -246,7 +245,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         }
     }
 
-    private void commitPartitions(Map<Integer, Long> offsetsToCommit,
+    private void commitPartitions(Map<Integer, OffsetAndMetadata> offsetsToCommit,
                                   Map<Integer, List<CompletionMarker>> markersByPartition,
                                   Set<String> local, List<CompletionMarker> committedMarkers) {
         long now = System.nanoTime();
@@ -281,7 +280,8 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
             for (var marker : markers) { producer.send(marker.record(settings.completionTopic())); }
             commitHook.accept(partition, CommitPoint.MARKERS_SENT);
             producer.sendOffsetsToTransaction(Map.of(topicPartition,
-                    new OffsetAndMetadata(entry.getValue(), offsetMetadata())), groupMetadata);
+                    new OffsetAndMetadata(entry.getValue().offset(), entry.getValue().leaderEpoch(), offsetMetadata())),
+                    groupMetadata);
             commitHook.accept(partition, CommitPoint.OFFSETS_STAGED);
             producer.commitTransaction();
             commitHook.accept(partition, CommitPoint.LOCAL_COMMITTED);
@@ -367,6 +367,11 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
         }
         lastIdentityCheckNanos = System.nanoTime();
     }
+    /** A stored leader epoch makes the client reject an offset whose events were lost and replaced. */
+    private void seek(TopicPartition partition, OffsetAndMetadata committed, long start) {
+        if (committed == null || committed.offset() == 0) { input.seek(partition, start); }
+        else { input.seek(partition, committed); }
+    }
     private String offsetMetadata() { return "kaa-ledger=" + ledgerBoundary.topicId() + ";input=" + inputTopicId; }
     private void requireUsable() {
         requireOwner();
@@ -446,7 +451,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                 }
                 for (TopicPartition partition : partitions) {
                     var offset = offsets.get(partition);
-                    input.seek(partition, offset == null ? 0 : offset.offset());
+                    seek(partition, offset, 0);
                 }
             } else {
                 for (TopicPartition partition : partitions) {
@@ -457,7 +462,7 @@ public final class ActiveKafkaConsumer implements AutoCloseable {
                                 "business retained beginning advanced past committed consumer offset on partition "
                                         + partition.partition());
                     }
-                    input.seek(partition, offset == null ? beginning : offset.offset());
+                    seek(partition, offset, beginning);
                 }
             }
         }
